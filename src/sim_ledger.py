@@ -23,7 +23,6 @@ except Exception:
     except Exception:
         MATCHES_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "soccer.db"
 
-# 使用獨立的 sim_ledger.db 儲存模擬注單，避免每日更新 soccer.db 時被覆蓋
 LEDGER_DB_PATH = Path(MATCHES_DB_PATH).resolve().parent / "sim_ledger.db"
 GITHUB_CSV_PATH = "data/sim_bets.csv"
 GITHUB_DATA_BRANCH = "sim-ledger-data"
@@ -88,7 +87,6 @@ def _gh_request(url: str, token: str, method: str = "GET", payload: dict = None)
 
 
 def _ensure_data_branch(token: str, repo: str) -> str:
-    """確保存在獨立的 sim-ledger-data 分支，避免每次落注推送到 main 觸發 Streamlit Cloud 重啟"""
     ref_url = f"https://api.github.com/repos/{repo}/git/ref/heads/{GITHUB_DATA_BRANCH}"
     st_code, _ = _gh_request(ref_url, token)
     if st_code == 200:
@@ -172,7 +170,6 @@ def _hydrate_db_from_github_if_needed():
         _CLOUD_HYDRATED = True
         return
 
-    # 優先從獨立資料分支讀取，若無則相容舊版 main 分支
     csv_text, _ = _github_get_file(token, repo, GITHUB_CSV_PATH, GITHUB_DATA_BRANCH)
     if not csv_text:
         csv_text, _ = _github_get_file(token, repo, GITHUB_CSV_PATH, "main")
@@ -407,6 +404,24 @@ def _evaluate_outcome_from_score(market_type: str, selection: str, line: float, 
 
 def auto_settle_pending_bets() -> int:
     init_sim_db()
+
+    # 結算前先自動呼叫 scraper 更新最新完賽比數至 soccer.db
+    try:
+        import scraper
+        if hasattr(scraper, "run_scraper"):
+            scraper.run_scraper()
+        elif hasattr(scraper, "main"):
+            scraper.main()
+    except Exception:
+        try:
+            from src import scraper
+            if hasattr(scraper, "run_scraper"):
+                scraper.run_scraper()
+            elif hasattr(scraper, "main"):
+                scraper.main()
+        except Exception:
+            pass
+
     conn_l = sqlite3.connect(LEDGER_DB_PATH)
     cur_l = conn_l.cursor()
     cur_l.execute(
@@ -420,40 +435,61 @@ def auto_settle_pending_bets() -> int:
 
     conn_m = sqlite3.connect(MATCHES_DB_PATH)
     cur_m = conn_m.cursor()
+
+    cur_m.execute("PRAGMA table_info(matches)")
+    cols = {row[1] for row in cur_m.fetchall()}
+    has_corners = {"home_corners", "away_corners"}.issubset(cols)
+
     settled_count = 0
 
     for bet_id, m_date, lg, ht, at, mkt, sel, line, odds, stake in pending:
+        sel_cols = "home_goals, away_goals, date" + (", home_corners, away_corners" if has_corners else "")
         cur_m.execute(
-            """
-            SELECT home_goals, away_goals, date FROM matches
+            f"""
+            SELECT {sel_cols} FROM matches
             WHERE status = 'finished' AND home_team = ? AND away_team = ?
             ORDER BY rowid DESC LIMIT 3
             """,
             (ht, at),
         )
         candidates = cur_m.fetchall()
-        matched_score = None
-        for hg, ag, f_date in candidates:
+        matched_row = None
+        for row in candidates:
+            f_date = row[2]
             if m_date == f_date:
-                matched_score = (int(hg), int(ag))
+                matched_row = row
                 break
             try:
                 d1 = datetime.strptime(m_date, "%d/%m/%Y")
                 d2 = datetime.strptime(f_date, "%d/%m/%Y")
-                if abs((d1 - d2).days) <= 1:
-                    matched_score = (int(hg), int(ag))
+                if abs((d1 - d2).days) <= 2:
+                    matched_row = row
                     break
             except Exception:
                 continue
 
-        if matched_score is not None:
-            hg, ag = matched_score
-            outcome = _evaluate_outcome_from_score(mkt, sel, float(line), hg, ag)
+        if matched_row is not None:
+            hg, ag = int(matched_row[0]), int(matched_row[1])
+            score_str = f"{hg}-{ag}"
+
+            if mkt == "角球大細 (Corners)" and has_corners and matched_row[3] is not None and matched_row[4] is not None:
+                tot_c = int(matched_row[3]) + int(matched_row[4])
+                diff = (tot_c - float(line)) if "大" in sel else (float(line) - tot_c)
+                if diff > 0:
+                    outcome = "全贏 (Won)"
+                elif diff == 0:
+                    outcome = "走盤/退本 (Push)"
+                else:
+                    outcome = "全輸 (Lost)"
+                score_str = f"{hg}-{ag} (角球{tot_c})"
+            else:
+                outcome = _evaluate_outcome_from_score(mkt, sel, float(line), hg, ag)
+
             if outcome != "待開獎 (Pending)":
                 pnl = calc_hkjc_pnl(outcome, float(stake), float(odds))
                 cur_l.execute(
                     "UPDATE sim_bets SET status = ?, result_score = ?, pnl = ? WHERE bet_id = ?",
-                    (outcome, f"{hg}-{ag}", pnl, bet_id),
+                    (outcome, score_str, pnl, bet_id),
                 )
                 settled_count += 1
 

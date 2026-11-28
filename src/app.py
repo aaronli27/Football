@@ -31,14 +31,20 @@ def get_cached_hkjc_live_pool():
     except Exception:
         return []
 
+
 def get_persistent_sim_bets() -> pd.DataFrame:
     """Keep bet ledger alive in session_state across widget reruns and sync with SQLite."""
     db_df = load_all_sim_bets()
     if not db_df.empty:
         st.session_state["sim_bets_backup"] = db_df.copy()
+        st.session_state["sim_intentionally_empty"] = False
         return db_df
-    if "sim_bets_backup" in st.session_state and not st.session_state["sim_bets_backup"].empty:
-        # Restore to SQLite if the DB file was reset on rerun/restart
+
+    if (
+        not st.session_state.get("sim_intentionally_empty", False)
+        and "sim_bets_backup" in st.session_state
+        and not st.session_state["sim_bets_backup"].empty
+    ):
         backup_df = st.session_state["sim_bets_backup"]
         for _, r in backup_df.iterrows():
             add_sim_bet(
@@ -288,7 +294,6 @@ with tab2:
     match_key = f"{home_team} vs {away_team}"
     auto_data = dict(live_odds_dict.get(match_key, {}))
 
-    # 優先同步 HKJC 官方 5 大全場彩池即時盤口與賠率
     hkjc_match = find_hkjc_match_odds(home_team, away_team, get_cached_hkjc_live_pool())
     if hkjc_match:
         st.success(f"🟢 已自動同步 HKJC 足智彩即時盤口與賠率：**{hkjc_match.get('hkjc_label')}**")
@@ -700,7 +705,6 @@ with tab3:
     u_live_odds = get_cached_live_odds("UEFA-Champions-League")
     u_auto = dict(u_live_odds.get(f"{u_home} vs {u_away}", {}))
 
-    # 優先同步 HKJC 歐聯官方即時盤口與賠率
     u_hkjc_match = find_hkjc_match_odds(u_home, u_away, get_cached_hkjc_live_pool())
     if u_hkjc_match:
         st.success(f"🟢 已自動同步 HKJC 歐聯即時盤口與賠率：**{u_hkjc_match.get('hkjc_label')}**")
@@ -1006,7 +1010,6 @@ with tab5:
     st.subheader("📝 足智彩 (HKJC) 模擬買波落注台與實戰注單記錄簿")
     st.caption("專用於模擬真實 HKJC 落注紀律、記錄每筆 +EV 出手、自動核對完賽賽果派彩，並追蹤長期 ROI 與資金曲線。")
 
-    # 1. 載入現有模擬注單並計算資金總覽 KPI
     bets_df = get_persistent_sim_bets()
     top_c1, top_c2, top_c3 = st.columns([1.4, 1.3, 1.3])
     init_bankroll = top_c1.number_input("模擬起始總本金 (HKD)", min_value=500, value=10000, step=1000, key="sim_init_br")
@@ -1014,10 +1017,12 @@ with tab5:
     with top_c2:
         st.write("")
         if st.button("🔄 自動核對完賽賽果並結算", use_container_width=True, key="sim_auto_settle_btn"):
-            n_settled = auto_settle_pending_bets()
+            with st.spinner("正在同步最新完賽比數並核對待開獎注單..."):
+                n_settled = auto_settle_pending_bets()
             if n_settled > 0:
-                st.success(f"✅ 已自動核對完賽比數並完成結算 **{n_settled}** 張注單！")
                 bets_df = load_all_sim_bets()
+                st.session_state["sim_bets_backup"] = bets_df.copy()
+                st.success(f"✅ 已自動核對完賽比數並完成結算 **{n_settled}** 張注單！")
             else:
                 st.info("暫無新增已完賽可自動結算的待開獎注單（盃賽或角球盤請於下方手動結算）。")
 
@@ -1056,7 +1061,6 @@ with tab5:
 
     st.divider()
 
-    # 2. 新增模擬落注表單（支援從資料庫待開賽賽程一鍵帶入）
     st.markdown("### 🎫 新增模擬買波注單（模擬落注台）")
 
     conn = sqlite3.connect(DB_PATH)
@@ -1098,7 +1102,6 @@ with tab5:
     bc1, bc2, bc3, bc4 = st.columns([1.5, 1.8, 1.1, 1.1])
     s_mkt = bc1.selectbox("足智彩玩法類別", MARKET_TYPES, key="sim_mkt_type")
 
-    # 根據玩法動態提供常用選項建議，並優先帶入 HKJC 即時盤口線
     if s_mkt == "主客和 (HAD)":
         sel_presets = [f"主勝 ({s_home})", "和局 (Draw)", f"客勝 ({s_away})"]
         s_sel = bc2.selectbox("投注選項", sel_presets, key="sim_sel_had")
@@ -1161,8 +1164,6 @@ with tab5:
         key=f"sim_odds_{s_home}_{s_away}_{s_mkt}_{s_sel}",
     )
 
-
-    # 自動嘗試計算該場次模型參考勝率與 EV
     auto_mod_p = 0.0
     try:
         ucl_ref = load_ucl_model()
@@ -1235,13 +1236,13 @@ with tab5:
                 is_whitelist=is_wl,
                 notes=s_notes,
             )
+            st.session_state["sim_intentionally_empty"] = False
             st.session_state["sim_bets_backup"] = load_all_sim_bets()
             st.success(f"🎉 已成功記錄模擬注單：{s_home} vs {s_away}｜{s_sel} @ {s_odds:.2f}（注碼 ${s_stake:.0f}）")
             st.rerun()
 
     st.divider()
 
-    # 3. 資金曲線與賽道績效分析
     if not settled_df.empty:
         st.markdown("### 📈 模擬買波累計盈虧資金曲線 (Cumulative P&L)")
         chart_df = settled_df.sort_values("bet_id").copy()
@@ -1264,7 +1265,6 @@ with tab5:
             grp_mkt.columns = ["足智彩玩法", "已結算注數", "總投入 (HKD)", "淨盈虧 (HKD)", "ROI (%)"]
             st.dataframe(grp_mkt, use_container_width=True, hide_index=True)
 
-    # 4. 完整買波記錄簿與手動結算／刪除工具
     st.markdown("### 📋 模擬買波歷史注單總表")
     if bets_df.empty:
         st.info("目前尚未有任何模擬買波記錄，請在上方「模擬落注台」新增你的第一筆模擬注單！")
@@ -1290,7 +1290,6 @@ with tab5:
         })
         st.dataframe(show_cols, use_container_width=True, hide_index=True)
 
-        # 手動結算或刪除指定注單
         with st.expander("🛠️ 手動派彩結算 / 修改狀態 / 刪除誤輸入注單", expanded=True):
             act_c1, act_c2, act_c3, act_c4, act_c5 = st.columns([1.2, 1.5, 1.1, 1.1, 1.0])
             bet_ids = bets_df["bet_id"].tolist()
@@ -1308,17 +1307,20 @@ with tab5:
                 st.write("")
                 if st.button("🗑️ 刪除注單", use_container_width=True, key="sim_del_btn"):
                     delete_sim_bet(int(target_id))
-                    st.session_state["sim_bets_backup"] = load_all_sim_bets()
+                    latest_df = load_all_sim_bets()
+                    st.session_state["sim_bets_backup"] = latest_df
+                    st.session_state["sim_intentionally_empty"] = latest_df.empty
                     st.warning(f"已刪除注單 #{target_id}。")
                     st.rerun()
 
-    # 5. CSV 匯入還原區（確保雲端重啟後可隨時恢復歷史記錄）
     with st.expander("📤 從 CSV 備份檔匯入還原買波記錄"):
         up_csv = st.file_uploader("上傳先前匯出的 `hkjc_sim_bets_*.csv`", type=["csv"], key="sim_import_csv_file")
         if up_csv is not None:
             if st.button("確認匯入 CSV 記錄", key="sim_confirm_import"):
                 try:
                     n_imp = import_sim_bets_csv(up_csv)
+                    st.session_state["sim_intentionally_empty"] = False
+                    st.session_state["sim_bets_backup"] = load_all_sim_bets()
                     st.success(f"✅ 已成功匯入 **{n_imp}** 筆歷史模擬買波記錄！")
                     st.rerun()
                 except Exception as e:
