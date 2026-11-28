@@ -1017,14 +1017,16 @@ with tab5:
     with top_c2:
         st.write("")
         if st.button("🔄 自動核對完賽賽果並結算", use_container_width=True, key="sim_auto_settle_btn"):
-            with st.spinner("正在同步最新完賽比數並核對待開獎注單..."):
-                n_settled = auto_settle_pending_bets()
+            with st.spinner("正在向 ESPN 查詢最新完賽比數並核對待開獎注單..."):
+                n_settled, settle_logs = auto_settle_pending_bets()
             if n_settled > 0:
                 bets_df = load_all_sim_bets()
                 st.session_state["sim_bets_backup"] = bets_df.copy()
                 st.success(f"✅ 已自動核對完賽比數並完成結算 **{n_settled}** 張注單！")
             else:
-                st.info("暫無新增已完賽可自動結算的待開獎注單（盃賽或角球盤請於下方手動結算）。")
+                st.warning("未有注單完成自動結算，詳細原因如下：")
+            for msg in settle_logs:
+                st.caption(msg)
 
     with top_c3:
         st.write("")
