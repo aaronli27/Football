@@ -1,4 +1,5 @@
 import base64
+import difflib
 import io
 import json
 import os
@@ -23,7 +24,6 @@ except Exception:
     except Exception:
         MATCHES_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "soccer.db"
 
-# 使用獨立的 sim_ledger.db 儲存模擬注單，避免每日更新 soccer.db 時被覆蓋
 LEDGER_DB_PATH = Path(MATCHES_DB_PATH).resolve().parent / "sim_ledger.db"
 GITHUB_CSV_PATH = "data/sim_bets.csv"
 GITHUB_DATA_BRANCH = "sim-ledger-data"
@@ -105,6 +105,18 @@ def _team_match(db_name: str, api_names: list) -> bool:
         n2 = _norm_team(raw)
         if n1 == n2 or n1 in n2 or n2 in n1:
             return True
+        clean1 = " ".join(
+            w for w in n1.split()
+            if w not in ("fc", "sc", "cf", "afc", "sv", "vfl", "vfb", "rb", "1.", "98", "04", "05")
+        )
+        clean2 = " ".join(
+            w for w in n2.split()
+            if w not in ("fc", "sc", "cf", "afc", "sv", "vfl", "vfb", "rb", "1.", "98", "04", "05")
+        )
+        if clean1 and clean2 and (clean1 in clean2 or clean2 in clean1):
+            return True
+        if difflib.SequenceMatcher(None, clean1 or n1, clean2 or n2).ratio() >= 0.72:
+            return True
     return False
 
 
@@ -144,7 +156,6 @@ def _gh_request(url: str, token: str, method: str = "GET", payload: dict = None)
 
 
 def _ensure_data_branch(token: str, repo: str) -> str:
-    """確保存在獨立的 sim-ledger-data 分支，避免每次落注推送到 main 觸發 Streamlit Cloud 重啟"""
     ref_url = f"https://api.github.com/repos/{repo}/git/ref/heads/{GITHUB_DATA_BRANCH}"
     st_code, _ = _gh_request(ref_url, token)
     if st_code == 200:
@@ -460,99 +471,18 @@ def _evaluate_outcome_from_score(market_type: str, selection: str, line: float, 
     return "待開獎 (Pending)"
 
 
-def _fetch_hkjc_finished_result(match_date_str: str, home_team: str, away_team: str):
-    """直接向 HKJC 官方 GraphQL 查詢指定日期前後 1 天內的已完賽比數與全場角球數"""
-    try:
-        from curl_cffi import requests as cffi_requests
-    except Exception:
-        return None
-
-    try:
-        base_dt = datetime.strptime(match_date_str, "%d/%m/%Y")
-    except Exception:
-        base_dt = datetime.now()
-
-    start_d = (base_dt - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    end_d = (base_dt + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-
-    query_str = (
-        "query matchList($startIndex:Int$endIndex:Int$startDate:String$endDate:String"
-        "$fbOddsTypes:[FBOddsType]!$fbOddsTypesM:[FBOddsType]!$showAllMatch:Boolean){"
-        "matches(startIndex:$startIndex endIndex:$endIndex startDate:$startDate endDate:$endDate "
-        "fbOddsTypes:$fbOddsTypesM fbOddsTypesM:$fbOddsTypesM showAllMatch:$showAllMatch){"
-        "id frontEndId matchDate status "
-        "homeTeam{name_en name_ch}awayTeam{name_en name_ch}"
-        "runningResult{homeScore awayScore corner homeCorner awayCorner}"
-        "runningResultExtra{homeScore awayScore corner homeCorner awayCorner}"
-        "}}"
-    )
-    payload = {
-        "operationName": "matchList",
-        "variables": {
-            "startIndex": 1,
-            "endIndex": 120,
-            "startDate": start_d,
-            "endDate": end_d,
-            "fbOddsTypes": ["HAD"],
-            "fbOddsTypesM": ["HAD"],
-            "showAllMatch": True,
-        },
-        "query": query_str,
-    }
-    headers = {
-        "Accept": "*/*",
-        "Content-Type": "application/json",
-        "Origin": "https://bet.hkjc.com",
-        "Referer": "https://bet.hkjc.com/",
-    }
-
-    try:
-        sess = cffi_requests.Session(impersonate="chrome")
-        sess.get("https://bet.hkjc.com/ch/football/results", timeout=8)
-        resp = sess.post("https://info.cld.hkjc.com/graphql/base/", headers=headers, json=payload, timeout=12)
-        if resp.status_code != 200:
-            return None
-        matches = resp.json().get("data", {}).get("matches") or []
-    except Exception:
-        return None
-
-    for m in matches:
-        st_str = str(m.get("status") or "").upper()
-        rr = m.get("runningResult") or {}
-        if rr.get("homeScore") is None or rr.get("awayScore") is None:
-            continue
-        if st_str not in ("RESULT_IN", "FINISHED", "COMPLETED", "PAYOUT", "CLOSED") and "RESULT" not in st_str:
-            continue
-
-        h_obj = m.get("homeTeam") or {}
-        a_obj = m.get("awayTeam") or {}
-        h_names = [h_obj.get("name_en"), h_obj.get("name_ch")]
-        a_names = [a_obj.get("name_en"), a_obj.get("name_ch")]
-
-        if _team_match(home_team, h_names) and _team_match(away_team, a_names):
-            try:
-                hg = int(rr["homeScore"])
-                ag = int(rr["awayScore"])
-                tot_c = rr.get("corner")
-                if tot_c is None and rr.get("homeCorner") is not None and rr.get("awayCorner") is not None:
-                    tot_c = int(rr["homeCorner"]) + int(rr["awayCorner"])
-                elif tot_c is not None:
-                    tot_c = int(tot_c)
-                return {"hg": hg, "ag": ag, "corners": tot_c}
-            except Exception:
-                continue
-    return None
-
-
 def _fetch_espn_finished_score(league: str, match_date_str: str, home_team: str, away_team: str):
-    """直接向 ESPN Scoreboard API 查詢指定日期前後 2 天內的完賽比數 (hg, ag)"""
+    """向 ESPN Scoreboard API 查詢指定日期前後 3 天內的完賽比數 (hg, ag)"""
     slug = ESPN_LEAGUE_SLUGS.get(league, "all")
     try:
-        base_dt = datetime.strptime(match_date_str, "%d/%m/%Y")
+        base_dt = datetime.strptime(match_date_str.strip(), "%d/%m/%Y")
     except Exception:
-        base_dt = datetime.now()
+        try:
+            base_dt = datetime.strptime(match_date_str.strip(), "%Y-%m-%d")
+        except Exception:
+            base_dt = datetime.now()
 
-    for delta in (0, -1, 1, -2):
+    for delta in (0, -1, 1, -2, 2, -3):
         dt_str = (base_dt + pd.Timedelta(days=delta)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={dt_str}&limit=300"
         try:
@@ -565,7 +495,9 @@ def _fetch_espn_finished_score(league: str, match_date_str: str, home_team: str,
         for ev in data.get("events", []):
             comp = (ev.get("competitions") or [{}])[0]
             st_type = (comp.get("status") or {}).get("type") or {}
-            is_done = bool(st_type.get("completed")) or st_type.get("state") == "post" or "FINAL" in str(st_type.get("name", ""))
+            st_state = str(st_type.get("state", "")).lower()
+            st_name = str(st_type.get("name", "")).upper()
+            is_done = bool(st_type.get("completed")) or st_state == "post" or "FINAL" in st_name or "FULL_TIME" in st_name
             if not is_done:
                 continue
 
@@ -577,8 +509,8 @@ def _fetch_espn_finished_score(league: str, match_date_str: str, home_team: str,
 
             ht_obj = h_item.get("team") or {}
             at_obj = a_item.get("team") or {}
-            h_candidates = [ht_obj.get("displayName"), ht_obj.get("shortDisplayName"), ht_obj.get("name")]
-            a_candidates = [at_obj.get("displayName"), at_obj.get("shortDisplayName"), at_obj.get("name")]
+            h_candidates = [ht_obj.get("displayName"), ht_obj.get("shortDisplayName"), ht_obj.get("name"), ht_obj.get("abbreviation")]
+            a_candidates = [at_obj.get("displayName"), at_obj.get("shortDisplayName"), at_obj.get("name"), at_obj.get("abbreviation")]
 
             if _team_match(home_team, h_candidates) and _team_match(away_team, a_candidates):
                 try:
@@ -591,7 +523,8 @@ def _fetch_espn_finished_score(league: str, match_date_str: str, home_team: str,
     return None
 
 
-def auto_settle_pending_bets() -> int:
+def auto_settle_pending_bets():
+    """回傳 (settled_count, debug_logs) 方便前端顯示每張注單的核對狀態"""
     init_sim_db()
     conn_l = sqlite3.connect(LEDGER_DB_PATH)
     cur_l = conn_l.cursor()
@@ -602,78 +535,39 @@ def auto_settle_pending_bets() -> int:
     pending = cur_l.fetchall()
     if not pending:
         conn_l.close()
-        return 0
+        return 0, ["目前沒有狀態為「待開獎 (Pending)」的注單。"]
 
     settled_count = 0
+    debug_logs = []
 
     for bet_id, m_date, lg, ht, at, mkt, sel, line, odds, stake in pending:
-        res_info = None
+        if mkt == "角球大細 (Corners)":
+            debug_logs.append(f"注單 #{bet_id} [{ht} vs {at}]：角球盤口需手動輸入角球總數結算。")
+            continue
 
-        # 1. 優先向 HKJC 官方 GraphQL 查詢完賽比數與全場角球數
-        hkjc_res = _fetch_hkjc_finished_result(m_date, ht, at)
-        if hkjc_res is not None:
-            res_info = hkjc_res
+        espn_sc = _fetch_espn_finished_score(lg, m_date, ht, at)
+        if espn_sc is None:
+            debug_logs.append(f"注單 #{bet_id} [{m_date} | {lg} | {ht} vs {at}]：ESPN API 暫未查到完賽比數（可能尚未完場或隊名差異）。")
+            continue
 
-        # 2. 若 HKJC 歷史期數已過期，改向 ESPN 全聯賽 Scoreboard 查詢完賽比數
-        if res_info is None:
-            espn_sc = _fetch_espn_finished_score(lg, m_date, ht, at)
-            if espn_sc is not None:
-                res_info = {"hg": espn_sc[0], "ag": espn_sc[1], "corners": None}
-
-        # 3. 最後檢查本地 soccer.db（若存在）
-        if res_info is None and os.path.exists(MATCHES_DB_PATH):
-            try:
-                conn_m = sqlite3.connect(MATCHES_DB_PATH)
-                cur_m = conn_m.cursor()
-                cur_m.execute(
-                    "SELECT home_goals, away_goals, date FROM matches WHERE status = 'finished' AND home_team = ? AND away_team = ? ORDER BY rowid DESC LIMIT 3",
-                    (ht, at),
-                )
-                for hg, ag, f_date in cur_m.fetchall():
-                    if m_date == f_date:
-                        res_info = {"hg": int(hg), "ag": int(ag), "corners": None}
-                        break
-                    try:
-                        d1 = datetime.strptime(m_date, "%d/%m/%Y")
-                        d2 = datetime.strptime(f_date, "%d/%m/%Y")
-                        if abs((d1 - d2).days) <= 2:
-                            res_info = {"hg": int(hg), "ag": int(ag), "corners": None}
-                            break
-                    except Exception:
-                        continue
-                conn_m.close()
-            except Exception:
-                pass
-
-        if res_info is not None:
-            hg, ag, tot_c = res_info["hg"], res_info["ag"], res_info["corners"]
-            score_str = f"{hg}-{ag}"
-
-            if mkt == "角球大細 (Corners)" and tot_c is not None:
-                diff = (tot_c - float(line)) if "大" in sel else (float(line) - tot_c)
-                if diff > 0:
-                    outcome = "全贏 (Won)"
-                elif diff == 0:
-                    outcome = "走盤/退本 (Push)"
-                else:
-                    outcome = "全輸 (Lost)"
-                score_str = f"{hg}-{ag} (角球{tot_c})"
-            else:
-                outcome = _evaluate_outcome_from_score(mkt, sel, float(line), hg, ag)
-
-            if outcome != "待開獎 (Pending)":
-                pnl = calc_hkjc_pnl(outcome, float(stake), float(odds))
-                cur_l.execute(
-                    "UPDATE sim_bets SET status = ?, result_score = ?, pnl = ? WHERE bet_id = ?",
-                    (outcome, score_str, pnl, bet_id),
-                )
-                settled_count += 1
+        hg, ag = espn_sc
+        outcome = _evaluate_outcome_from_score(mkt, sel, float(line), hg, ag)
+        if outcome != "待開獎 (Pending)":
+            pnl = calc_hkjc_pnl(outcome, float(stake), float(odds))
+            cur_l.execute(
+                "UPDATE sim_bets SET status = ?, result_score = ?, pnl = ? WHERE bet_id = ?",
+                (outcome, f"{hg}-{ag}", pnl, bet_id),
+            )
+            settled_count += 1
+            debug_logs.append(f"✅ 注單 #{bet_id} [{ht} vs {at}] 完場 {hg}-{ag} -> {outcome} ({pnl:+.1f} HKD)")
+        else:
+            debug_logs.append(f"注單 #{bet_id} [{ht} vs {at}] 完場 {hg}-{ag}，但玩法「{mkt}」需手動結算。")
 
     conn_l.commit()
     conn_l.close()
     if settled_count > 0:
         _sync_db_to_github(f"auto-settle {settled_count} bets")
-    return settled_count
+    return settled_count, debug_logs
 
 
 def load_all_sim_bets() -> pd.DataFrame:
