@@ -71,7 +71,7 @@ def get_domestic_model(league: str) -> PoissonMatchPredictor:
     return PoissonMatchPredictor(league=league, goal_weight=0.4, half_life_days=45.0)
 
 
-@st.cache_data(ttl=180, max_entries=2)
+@st.cache_data(ttl=300, max_entries=2)
 def get_cached_hkjc_live_pool():
     try:
         return fetch_hkjc_live_matches(max_matches=240, days_ahead=4)

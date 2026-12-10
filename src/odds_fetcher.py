@@ -31,7 +31,7 @@ def fetch_espn_live_odds(league: str) -> dict:
         return {}
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
     try:
-        resp = http_get(url, timeout=10)
+        resp = http_get(url, timeout=6)
         events = resp.json().get("events", []) if resp.status_code == 200 else []
     except Exception:
         return {}

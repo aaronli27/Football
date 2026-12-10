@@ -1,7 +1,22 @@
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
+
+_SCOREBOARD_CACHE: dict[str, tuple[float, dict]] = {}
+_SCOREBOARD_TTL = 300.0
+
+
+def _get_espn_scoreboard(code: str, timeout: int = 6) -> dict:
+    now = time.time()
+    cached = _SCOREBOARD_CACHE.get(code)
+    if cached and (now - cached[0]) < _SCOREBOARD_TTL:
+        return cached[1]
+    sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
+    data = http_get(sb_url, timeout=timeout).json()
+    _SCOREBOARD_CACHE[code] = (now, data)
+    return data
 
 try:
     from config import DB_PATH, ESPN_LEAGUES
@@ -118,8 +133,7 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
         return result
 
     try:
-        sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
-        sb_resp = http_get(sb_url, timeout=12).json()
+        sb_resp = _get_espn_scoreboard(code, timeout=6)
         event_id = None
         for ev in sb_resp.get("events", []):
             comps = ev.get("competitions", [{}])[0].get("competitors", [])
@@ -136,7 +150,7 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
 
         result["found_event"] = True
         sum_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/summary?event={event_id}"
-        sum_data = http_get(sum_url, timeout=12).json()
+        sum_data = http_get(sum_url, timeout=6).json()
 
         for roster_block in sum_data.get("rosters", []):
             side = roster_block.get("homeAway", "")
