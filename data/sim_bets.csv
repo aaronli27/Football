@@ -1,3 +1,4 @@
 ﻿bet_id,created_at,match_date,league,home_team,away_team,market_type,selection,line,odds,stake,model_prob,ev_pct,is_whitelist,status,result_score,pnl,notes,closing_odds,clv_pct
 1,2026-12-10 15:58,12/12/2026,JPN-J1 League,Cerezo Osaka,Machida Zelvia,角球大細 (Corners),角球細 (9.5),9.5,1.86,100.0,55.8,3.87,0,待開獎 (Pending),,0.0,自動雷達 (模型融合),0.0,0.0
 2,2026-12-10 16:20,13/12/2026,JPN-J1 League,Urawa Red Diamonds,Kawasaki Frontale,角球大細 (Corners),角球細 (10.5),10.5,1.81,100.0,57.0,3.13,0,待開獎 (Pending),,0.0,自動雷達 (模型融合),0.0,0.0
+3,2026-12-10 16:20,12/12/2026,ITA-Serie A,Como 1907,Bologna,入球大細 (HiLo),入球細 (2.5),2.5,1.91,100.0,53.5,2.22,0,待開獎 (Pending),,0.0,自動雷達 (模型融合),0.0,0.0
