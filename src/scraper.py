@@ -2,7 +2,7 @@ import argparse
 import io
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 
 try:
@@ -292,8 +292,8 @@ def fetch_extra_historical(days_back: int = 90, full_history: bool = False):
 fetch_extra_asian_historical = fetch_extra_historical
 
 
-def _fetch_espn_league_upcoming(league_name: str, code: str, current_season: str) -> list:
-    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
+def _fetch_espn_league_upcoming_day(league_name: str, code: str, dt_str: str, current_season: str) -> list:
+    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard?dates={dt_str}"
     rows = []
     try:
         resp = http_get(url, timeout=15)
@@ -313,22 +313,30 @@ def _fetch_espn_league_upcoming(league_name: str, code: str, current_season: str
             dt_fmt = datetime.strptime(dt_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
             mid = f"SCHED_{league_name}_{dt_fmt}_{h_team}_vs_{a_team}".replace(" ", "_")
             rows.append((mid, league_name, current_season, dt_fmt, h_team, a_team, None, None, "scheduled"))
-    except Exception as e:
-        print(f"[警告] 抓取 {league_name} 未來賽程失敗: {e}")
+    except Exception:
+        pass
     return rows
 
 
-def fetch_espn_upcoming():
-    """併發從 ESPN Scoreboard API 抓取全部 10 大聯賽 + 歐聯未來 7 天待開賽賽程（成功後才原子替換）。"""
+def fetch_espn_upcoming(days_ahead: int = 7):
+    """
+    併發逐日從 ESPN Scoreboard API 抓取全部 10 大聯賽 + 歐聯未來 7 天待開賽賽程
+    （解決不帶 dates 參數只回傳單日賽程的問題，並於抓到資料後原子替換）。
+    """
     current_season = get_current_euro_season_code()
     targets = [(lg, code) for lg, code in ESPN_LEAGUES.items() if lg != "KOR-K League 1"]
-    new_rows = []
+    today = datetime.now()
+    date_strs = [(today + timedelta(days=d)).strftime("%Y%m%d") for d in range(0, max(1, days_ahead) + 1)]
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(_fetch_espn_league_upcoming, lg, code, current_season) for lg, code in targets]
+    dedup_rows = {}
+    tasks = [(lg, code, d_str) for lg, code in targets for d_str in date_strs]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [pool.submit(_fetch_espn_league_upcoming_day, lg, code, d_str, current_season) for lg, code, d_str in tasks]
         for f in as_completed(futs):
-            new_rows.extend(f.result())
+            for row in f.result():
+                dedup_rows[row[0]] = row
 
+    new_rows = list(dedup_rows.values())
     if new_rows:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
@@ -342,7 +350,7 @@ def fetch_espn_upcoming():
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         conn.close()
-    print(f"[未來賽程] 已併發從 ESPN 同步 {len(new_rows)} 場待開賽賽事（賽季 {current_season}）。")
+    print(f"[未來賽程] 已併發從 ESPN 同步未來 {days_ahead} 天共 {len(new_rows)} 場待開賽賽事（賽季 {current_season}）。")
 
 
 if __name__ == "__main__":

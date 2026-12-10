@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import time
 from curl_cffi import requests
 
@@ -63,13 +64,21 @@ def _parse_condition_line(cond: str) -> float:
     return parse_handicap_line(cond)
 
 
-def _post_gql(session: requests.Session, odds_types: list, start_idx=1, end_idx=60, match_ids=None) -> dict:
+def _post_gql(
+    session: requests.Session,
+    odds_types: list,
+    start_idx=1,
+    end_idx=60,
+    match_ids=None,
+    start_date: str = None,
+    end_date: str = None,
+) -> dict:
     variables = {
         "fbOddsTypes": odds_types,
         "fbOddsTypesM": odds_types,
         "featuredMatchesOnly": False,
-        "startDate": None,
-        "endDate": None,
+        "startDate": start_date,
+        "endDate": end_date,
         "tournIds": None,
         "matchIds": match_ids,
         "startIndex": start_idx,
@@ -214,8 +223,10 @@ def _parse_matches_payload(raw_matches: list) -> list:
     return parsed_list
 
 
-def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) -> list:
-    """直連 HKJC GraphQL 接口，使用官方 47 彩池白名單一次拉取全玩法即時賠率。"""
+def fetch_hkjc_live_matches(max_matches: int = 240, days_ahead: int = 3, force_refresh: bool = False) -> list:
+    """
+    直連 HKJC GraphQL 接口，使用官方 47 彩池白名單分頁拉取全量開售賽事（最多 240 場，完整覆蓋未來 3+ 天）。
+    """
     global ACTIVE_CODES_USED
     now = time.time()
     if not force_refresh and _MEM_CACHE["data"] and (now - _MEM_CACHE["ts"] < 180):
@@ -223,16 +234,17 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
 
     session = requests.Session(impersonate="chrome")
     try:
-        session.get(HKJC_BASE_PAGE, timeout=10)
+        session.get(HKJC_BASE_PAGE, timeout=8)
     except Exception:
         pass
 
     raw_matches = []
+    # HKJC GraphQL 不允許同時傳 startDate/endDate 與 startIndex/endIndex，改採無日期限制分頁拉全池再依日期篩選
     try:
         for start in range(1, max_matches + 1, 30):
             end = min(start + 29, max_matches)
             if start > 1:
-                time.sleep(0.8)
+                time.sleep(0.35)
             res = _post_gql(session, WHITELISTED_ALL_ODDS_TYPES, start_idx=start, end_idx=end, match_ids=None)
             chunk = res.get("data", {}).get("matches") or []
             raw_matches.extend(chunk)
@@ -245,7 +257,7 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
         all_ids = [str(m["id"]) for m in base_matches if m.get("id")]
 
         for i in range(0, len(all_ids), 15):
-            time.sleep(0.9)
+            time.sleep(0.4)
             id_batch = all_ids[i : i + 15]
             try:
                 full_res = _post_gql(
@@ -263,6 +275,15 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
             raw_matches = base_matches
 
     parsed_list = _parse_matches_payload(raw_matches)
+    if days_ahead and days_ahead > 0 and parsed_list:
+        cutoff = (datetime.now() + timedelta(days=days_ahead + 1)).strftime("%Y-%m-%d")
+        filtered = []
+        for it in parsed_list:
+            md = str(it.get("match_date") or "")[:10]
+            if not md or md <= cutoff:
+                filtered.append(it)
+        if filtered:
+            parsed_list = filtered
 
     found_pools = set()
     for item in parsed_list:

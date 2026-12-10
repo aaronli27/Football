@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 import sqlite3
@@ -241,4 +242,7 @@ def backfill_npxg_and_ppda(days_back: int = 400):
 
 
 if __name__ == "__main__":
-    backfill_npxg_and_ppda(days_back=400)
+    parser = argparse.ArgumentParser(description="ESPN npxG 與 PPDA 壓迫指數回補工具")
+    parser.add_argument("--days", type=int, default=400, help="回溯回補天數（日常 CI 建議 45 天，全量 400 天）")
+    args = parser.parse_args()
+    backfill_npxg_and_ppda(days_back=args.days)

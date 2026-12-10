@@ -25,6 +25,7 @@ try:
         restore_sim_bets_dataframe,
         settle_bet_manual,
     )
+    from team_utils import resolve_team_in_roster
     from ucl_and_daily import CrossLeagueUCLPredictor
     from ui_helpers import build_full_market_ev_table, format_kelly_advice, scan_daily_hkjc_value_radar
 except ImportError:
@@ -49,6 +50,7 @@ except ImportError:
         restore_sim_bets_dataframe,
         settle_bet_manual,
     )
+    from src.team_utils import resolve_team_in_roster
     from src.ucl_and_daily import CrossLeagueUCLPredictor
     from src.ui_helpers import build_full_market_ev_table, format_kelly_advice, scan_daily_hkjc_value_radar
 
@@ -72,7 +74,7 @@ def get_domestic_model(league: str) -> PoissonMatchPredictor:
 @st.cache_data(ttl=180, max_entries=2)
 def get_cached_hkjc_live_pool():
     try:
-        return fetch_hkjc_live_matches(max_matches=100)
+        return fetch_hkjc_live_matches(max_matches=240, days_ahead=4)
     except Exception:
         return []
 
@@ -133,17 +135,35 @@ def get_persistent_sim_bets() -> pd.DataFrame:
     return db_df
 
 
+@st.cache_data(ttl=120, max_entries=2)
+def get_db_freshness_summary() -> tuple[str, int]:
+    """回傳 (最新完賽日期字串, 待開賽場數) 供手機端確認 GitHub Actions 每日自動更新狀態。"""
+    if not DB_PATH.exists():
+        return "無資料", 0
+    conn = sqlite3.connect(DB_PATH)
+    df_f = pd.read_sql_query("SELECT date FROM matches WHERE status = 'finished'", conn)
+    sched_cnt = conn.execute("SELECT COUNT(*) FROM matches WHERE status = 'scheduled'").fetchone()[0]
+    conn.close()
+    if df_f.empty:
+        return "無資料", int(sched_cnt)
+    dts = pd.to_datetime(df_f["date"], format="%d/%m/%Y", errors="coerce").dropna()
+    latest = dts.max().strftime("%Y-%m-%d") if not dts.empty else "未知"
+    return latest, int(sched_cnt)
+
+
 st.title("⚽ HKJC 足球量化與 +EV 全玩法戰情室")
 st.caption("10 大聯賽 + 歐聯 ｜ 真實 HxG & Betfair 銳盤 ｜ 3-Way LightGBM ｜ Sharp-to-Soft 打馬會")
 
 with st.sidebar:
     st.header("📡 即時賠率連線狀態")
-    if st.button("🔄 強制刷新 HKJC 即時賠率池", width="stretch"):
+    if st.button("🔄 強制刷新 HKJC 即時賠率池 (未來 3+ 天)", width="stretch"):
         get_cached_hkjc_live_pool.clear()
-        fetch_hkjc_live_matches(max_matches=100, force_refresh=True)
+        fetch_hkjc_live_matches(max_matches=240, days_ahead=4, force_refresh=True)
         st.rerun()
     _sb_pool = get_cached_hkjc_live_pool()
+    _latest_dt, _sched_cnt = get_db_freshness_summary()
     st.metric("已同步 HKJC 開售賽事", f"{len(_sb_pool)} 場")
+    st.caption(f"🗄️ 資料庫最新完賽：**{_latest_dt}** ｜ 待開賽 **{_sched_cnt}** 場（每日自動更新）")
 
     if get_odds_api_key():
         st.success("🎯 已啟用 The Odds API（Pinnacle / Betfair 銳盤自動連線）")
@@ -259,15 +279,65 @@ def render_tab_schedule():
 def render_tab_domestic():
     st.subheader("10 大聯賽對陣與 HKJC 全玩法 +EV 計算器（3-Way LightGBM ＋ Sharp-to-Soft）")
     available_leagues = list(LEAGUE_MOD_WEIGHTS.keys())
+    hkjc_pool = get_cached_hkjc_live_pool()
+    ucl_mod = load_ucl_model()
+
+    # 未來 3 天（可自調 1~7 天）一鍵賽程下拉選單，選取後自動切換聯賽、主客隊並載入 HKJC 即時賠率
+    sched_df = load_scheduled_matches()
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    fp1, fp2 = st.columns([2.6, 1.0])
+    dom_days = fp2.selectbox("賽程天數範圍", [3, 5, 7], index=0, format_func=lambda d: f"未來 {d} 天", key="dom_sched_days")
+
+    quick_items = []
+    if not sched_df.empty:
+        end_dt = today + timedelta(days=dom_days)
+        dom_upcoming = sched_df[
+            (sched_df["dt"] >= today)
+            & (sched_df["dt"] <= end_dt)
+            & (sched_df["league"].isin(available_leagues))
+        ]
+        for _, r in dom_upcoming.iterrows():
+            lg = str(r["league"])
+            roster = ucl_mod.league_models[lg].list_teams() if lg in ucl_mod.league_models else []
+            rh = resolve_team_in_roster(str(r["home_team"]), roster)
+            ra = resolve_team_in_roster(str(r["away_team"]), roster)
+            if not rh or not ra:
+                continue
+            hk_hit = find_hkjc_match_odds(rh, ra, hkjc_pool) if hkjc_pool else {}
+            tag = "🟢 HKJC已開售" if hk_hit else "⚪ 未開售"
+            label = f"{r['date']} | [{lg}] {rh} vs {ra} ({tag})"
+            quick_items.append({"label": label, "league": lg, "home": rh, "away": ra})
+
+    pick_labels = ["✍️ 手動自選聯賽與對陣"] + [it["label"] for it in quick_items]
+    sel_quick = fp1.selectbox(
+        f"📅 一鍵選擇未來 {dom_days} 天賽事（自動帶入對陣與 HKJC 賠率）",
+        pick_labels,
+        key="dom_quick_fixture",
+    )
+
+    if sel_quick != "✍️ 手動自選聯賽與對陣":
+        picked = quick_items[pick_labels.index(sel_quick) - 1]
+        def_lg = picked["league"]
+        def_h_team = picked["home"]
+        def_a_team = picked["away"]
+        pick_tag = f"{def_lg}_{def_h_team}_{def_a_team}"
+    else:
+        def_lg = available_leagues[0]
+        def_h_team = None
+        def_a_team = None
+        pick_tag = "manual"
+
     col1, col2, col3, col4 = st.columns([2, 2, 2, 1.5])
     with col1:
-        league = st.selectbox("選擇聯賽", available_leagues, key="dom_league")
+        league = st.selectbox("選擇聯賽", available_leagues, index=available_leagues.index(def_lg), key=f"dom_league_{pick_tag}")
         model = get_domestic_model(league)
         teams = model.list_teams()
     with col2:
-        home_team = st.selectbox("主隊", teams, index=0, key=f"dom_home_{league}")
+        h_idx = teams.index(def_h_team) if (def_h_team in teams) else 0
+        home_team = st.selectbox("主隊", teams, index=h_idx, key=f"dom_home_{league}_{pick_tag}")
     with col3:
-        away_team = st.selectbox("客隊", teams, index=1 if len(teams) > 1 else 0, key=f"dom_away_{league}")
+        a_idx = teams.index(def_a_team) if (def_a_team in teams) else (1 if len(teams) > 1 else 0)
+        away_team = st.selectbox("客隊", teams, index=a_idx, key=f"dom_away_{league}_{pick_tag}")
     with col4:
         bankroll = st.number_input("總本金 (HKD)", min_value=100, value=10000, step=500, key="dom_bankroll")
 
@@ -319,10 +389,18 @@ def render_tab_domestic():
 
     live_odds_dict = get_cached_live_odds(league)
     auto_data = dict(live_odds_dict.get(f"{home_team} vs {away_team}", {}))
-    hkjc_match = find_hkjc_match_odds(home_team, away_team, get_cached_hkjc_live_pool())
+    hkjc_match = find_hkjc_match_odds(home_team, away_team, hkjc_pool)
     if hkjc_match:
-        st.success(f"🟢 已自動同步 HKJC 足智彩即時賠率：**{hkjc_match.get('hkjc_label')}**")
+        synced_pools = [
+            name for key, name in [
+                ("home_odd", "主客和"), ("hh_odd", "讓球主客和"),
+                ("h_ah_odd", "亞洲讓球"), ("over_g_odd", "入球大細"), ("over_c_odd", "角球大細"),
+            ] if hkjc_match.get(key)
+        ]
+        st.success(f"🟢 已自動同步 HKJC 足智彩即時賠率：**{hkjc_match.get('hkjc_label')}**（已載入：{' / '.join(synced_pools)}）")
         auto_data = {**auto_data, **hkjc_match}
+    elif sel_quick != "✍️ 手動自選聯賽與對陣":
+        st.info("ℹ️ 馬會尚未開售此場次（或超出馬會當前預售範圍），下方已先載入 ESPN 參考賠率／預設值，亦可上傳截圖或手動微調。")
 
     # Sharp-to-Soft 銳盤（自動由 The Odds API 拉取或手動輸入 Pinnacle/Betfair 賠率）
     sharp_map = get_cached_sharp_odds(league) if get_odds_api_key() else {}
@@ -365,7 +443,8 @@ def render_tab_domestic():
         key=f"dom_paste_{match_sig}",
     )
     parsed = [float(x) for x in raw_paste.replace(",", " ").split() if x.replace(".", "", 1).isdigit()]
-    w_sig = f"{match_sig}_{ocr_sig}_{len(parsed)}_{raw_paste.strip()}"
+    hkjc_sig = str(hkjc_match.get("hkjc_id", "none")) if hkjc_match else "none"
+    w_sig = f"{match_sig}_{hkjc_sig}_{ocr_sig}_{len(parsed)}_{raw_paste.strip()}"
 
     def_h = parsed[0] if len(parsed) > 0 else ocr_data.get("home_odd", auto_data.get("home_odd") or 2.10)
     def_d = parsed[1] if len(parsed) > 1 else ocr_data.get("draw_odd", auto_data.get("draw_odd") or 3.40)

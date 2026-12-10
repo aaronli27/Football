@@ -2,8 +2,11 @@ name: Daily Football Data & Model Pipeline
 
 on:
   schedule:
-    # 每天 UTC 07:00 執行 = 香港時間 (HKT, UTC+8) 每天下午 15:00
-    - cron: '0 7 * * *'
+    # 每日自動執行 2 次（避開整點擁擠）：
+    # 1. UTC 22:15 = 香港時間 06:15（歐洲深夜賽事完場後立即更新賽果、重訓並自動結算注單）
+    - cron: '15 22 * * *'
+    # 2. UTC 08:15 = 香港時間 16:15（下午開盤前更新未來 7 天最新賽程與賠率）
+    - cron: '15 8 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -20,6 +23,8 @@ jobs:
     steps:
       - name: 1. Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 2. Set up Python 3.11
         uses: actions/setup-python@v5
@@ -35,24 +40,37 @@ jobs:
       - name: 4. Run unit tests
         run: pytest -q
 
-      - name: 5. Incremental sync (2627 HxG/BFE), npxG/PPDA, backtest & 3-Way LightGBM
+      - name: 5. Incremental sync (2627 HxG/BFE + 7-day ESPN fixtures)
+        run: python src/scraper.py
+
+      - name: 6. Backfill recent npxG / PPDA & Asian stats (non-blocking on API hiccup)
+        continue-on-error: true
         run: |
-          python src/scraper.py
           python src/backfill_asian_stats.py
-          python src/advanced_metrics.py
+          python src/advanced_metrics.py --days 45
+
+      - name: 7. Run leak-free backtest, retrain 3-Way LightGBM & compact DB
+        run: |
           python src/backtest.py
           python src/residual_ml.py
           python -c "import sqlite3; c=sqlite3.connect('data/soccer.db'); c.execute('VACUUM'); c.close()"
 
-      - name: 6. Commit and push compact runtime artifacts only
+      - name: 8. Auto-settle pending simulation bets on sim-ledger-data branch
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python -c "import sys; sys.path.insert(0, 'src'); from sim_ledger import auto_settle_pending_bets; n, logs = auto_settle_pending_bets(); print(f'Auto-settled {n} bets'); print('\n'.join(logs))"
+
+      - name: 9. Commit and push compact runtime artifacts to main
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/soccer.db data/lgb_residual_model.pkl data/league_blend_weights.json
           if ! git diff --staged --quiet; then
-            git commit -m "chore(auto): daily sync 2627 HxG/BFE, npxG/PPDA & retrain 3-way LightGBM [skip ci]"
-            git pull --rebase origin main
-            git push
+            git commit -m "chore(auto): sync 2627 HxG/BFE, 7-day fixtures & retrain 3-way LightGBM [skip ci]"
+            git push origin main
           else
             echo "No database or model changes to commit."
           fi

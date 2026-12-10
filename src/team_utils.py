@@ -144,6 +144,8 @@ CANONICAL_TEAM_MAP = {
     "fc koln": "1. FC Koln",
     "1. fc koln": "1. FC Koln",
     "1. fc köln": "1. FC Koln",
+    "fc cologne": "1. FC Koln",
+    "cologne": "1. FC Koln",
     "hertha": "Hertha Berlin",
     "hertha berlin": "Hertha Berlin",
     "schalke 04": "Schalke 04",
