@@ -3,6 +3,11 @@ import numpy as np
 from PIL import Image
 
 try:
+    from team_utils import parse_handicap_line
+except ImportError:
+    from src.team_utils import parse_handicap_line
+
+try:
     from rapidocr_onnxruntime import RapidOCR
     _OCR_ENGINE = RapidOCR()
     HAS_OCR = True
@@ -30,7 +35,6 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
     if not result:
         return {"error": "未能從圖片中辨識出任何文字，請確認截圖清晰且包含賠率數字。"}
 
-    # 將辨識結果整理為包含中心點 (cx, cy) 的項目列表
     items = []
     for box, text, conf in result:
         if conf < 0.45:
@@ -44,7 +48,6 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
             "h": max(ys) - min(ys),
         })
 
-    # 依垂直高度 cy 聚類成同一列 (Row)
     items.sort(key=lambda x: x["cy"])
     rows = []
     for it in items:
@@ -67,15 +70,14 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
     raw_lines_preview = []
 
     odd_pattern = re.compile(r"^\d{1,2}\.\d{2}$")
-    handicap_pattern = re.compile(r"^[+-]\d+(?:/[+-]?\d+|\.\d+)?$")
-    line_bracket_pattern = re.compile(r"\[([+-]?\d+(?:/[+-]?\d+|\.\d+)?)\]")
+    handicap_pattern = re.compile(r"^[+-]\d+(?:\.\d+)?(?:/[+-]?\d+(?:\.\d+)?)?$")
+    line_bracket_pattern = re.compile(r"\[([+-]?\d+(?:\.\d+)?(?:/[+-]?\d+(?:\.\d+)?)?)\]")
 
     for r in rows:
         row_texts = [x["text"] for x in r]
         joined = " ".join(row_texts)
         raw_lines_preview.append(joined)
 
-        # 偵測目前所屬玩法區塊標題
         if any(k in joined for k in ["讓球主客和", "HHAD"]):
             current_section = "HHAD"
         elif any(k in joined for k in ["主客和", "HAD"]) and "讓球" not in joined:
@@ -87,7 +89,6 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
         elif any(k in joined for k in ["入球大細", "大細", "HiLo", "Total"]):
             current_section = "HILO"
 
-        # 擷取該列中的所有標準兩位小數賠率
         odds_in_row = []
         for t in row_texts:
             clean_t = t.replace(",", ".").strip()
@@ -96,39 +97,24 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
                 if 1.01 <= val <= 50.0:
                     odds_in_row.append(val)
 
-        # 擷取讓球或球線盤口數字
         m_br = line_bracket_pattern.search(joined)
         found_line = None
         if m_br:
-            raw_l = m_br.group(1)
-            if "/" in raw_l:
-                parts = [float(p) for p in raw_l.split("/")]
-                if parts[0] < 0 and parts[1] > 0:
-                    parts[1] = -parts[1]
-                found_line = sum(parts) / 2.0
-            else:
-                found_line = float(raw_l)
+            found_line = parse_handicap_line(m_br.group(1))
         else:
             for t in row_texts:
                 if handicap_pattern.match(t):
-                    if "/" in t:
-                        parts = [float(p) for p in t.split("/")]
-                        if parts[0] < 0 and parts[1] > 0:
-                            parts[1] = -parts[1]
-                        found_line = sum(parts) / 2.0
-                    else:
-                        found_line = float(t)
+                    found_line = parse_handicap_line(t)
                     break
 
-        # 依區塊與賠率數量映射至欄位
         if current_section == "HAD" and len(odds_in_row) >= 3 and "home_odd" not in parsed:
             parsed["home_odd"], parsed["draw_odd"], parsed["away_odd"] = odds_in_row[:3]
             current_section = "UNKNOWN"
 
         elif current_section == "HHAD" and len(odds_in_row) >= 3 and "hh_odd" not in parsed:
             parsed["hh_odd"], parsed["hd_odd"], parsed["ha_odd"] = odds_in_row[:3]
-            if found_line is not None and int(found_line) in [-2, -1, 1, 2]:
-                parsed["hhad_line"] = int(found_line)
+            if found_line is not None and int(round(found_line)) in [-3, -2, -1, 1, 2, 3]:
+                parsed["hhad_line"] = int(round(found_line))
             current_section = "UNKNOWN"
 
         elif current_section == "HDC" and len(odds_in_row) >= 2 and "h_ah_odd" not in parsed:
@@ -139,9 +125,9 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
 
         elif current_section == "HILO" and len(odds_in_row) >= 2 and "over_g_odd" not in parsed:
             parsed["over_g_odd"], parsed["under_g_odd"] = odds_in_row[:2]
-            m_gl = re.search(r"(1\.5|2\.5|3\.5|4\.5)", joined)
+            m_gl = re.search(r"(\d+\.\d+/\d+\.\d+|\d+\.5|[234]\.0)", joined)
             if m_gl:
-                parsed["goal_line"] = float(m_gl.group(1))
+                parsed["goal_line"] = parse_handicap_line(m_gl.group(1))
             current_section = "UNKNOWN"
 
         elif current_section == "CORNER" and len(odds_in_row) >= 2 and "over_c_odd" not in parsed:
@@ -151,7 +137,6 @@ def parse_hkjc_screenshot(uploaded_file) -> dict:
                 parsed["corner_line"] = float(m_cl.group(1))
             current_section = "UNKNOWN"
 
-        # 備援規則：若標題未被抓到，依該列出現 3 個賠率自動推斷主客和
         elif "home_odd" not in parsed and len(odds_in_row) == 3 and found_line is None:
             parsed["home_odd"], parsed["draw_odd"], parsed["away_odd"] = odds_in_row
 

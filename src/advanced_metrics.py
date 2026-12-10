@@ -3,49 +3,31 @@ import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
-from difflib import SequenceMatcher
-from pathlib import Path
-from curl_cffi import requests
 
-DB_PATH = Path("data/soccer.db")
+try:
+    from config import DB_PATH, ESPN_LEAGUES
+    from db import init_db
+    from http_client import http_get
+    from team_utils import team_similarity
+except ImportError:
+    from src.config import DB_PATH, ESPN_LEAGUES
+    from src.db import init_db
+    from src.http_client import http_get
+    from src.team_utils import team_similarity
 
 ESPN_LEAGUE_CODES = {
-    "ENG-Premier League": "eng.1",
-    "ENG-Championship":   "eng.2",
-    "ESP-La Liga":        "esp.1",
-    "GER-Bundesliga":     "ger.1",
-    "ITA-Serie A":        "ita.1",
-    "FRA-Ligue 1":        "fra.1",
-    "NED-Eredivisie":     "ned.1",
-    "POR-Primeira Liga":  "por.1",
-    "JPN-J1 League":      "jpn.1",
+    k: v for k, v in ESPN_LEAGUES.items()
+    if k not in ("UEFA-Champions-League", "KOR-K League 1")
 }
 
 
 def upgrade_db_schema():
-    """在現有 match_stats 資料表安全新增 home_npxg, away_npxg, home_ppda, away_ppda 欄位"""
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("PRAGMA table_info(match_stats)")
-    existing_cols = {row[1] for row in cur.fetchall()}
-
-    new_cols = {
-        "home_npxg": "REAL",
-        "away_npxg": "REAL",
-        "home_ppda": "REAL",
-        "away_ppda": "REAL",
-    }
-    for col, dtype in new_cols.items():
-        if col not in existing_cols:
-            cur.execute(f"ALTER TABLE match_stats ADD COLUMN {col} {dtype}")
-            print(f"[資料庫升級] 已新增欄位: match_stats.{col}")
-
-    conn.commit()
-    conn.close()
+    """確保 match_stats 包含 home_npxg, away_npxg, home_ppda, away_ppda 欄位。"""
+    init_db()
 
 
 def _parse_espn_npxg_and_ppda(summary_json: dict, base_h_xg: float, base_a_xg: float) -> tuple:
-    """從 ESPN summary JSON 提取十二碼次數（計算 npxG）與傳球/防守動作（計算 PPDA）"""
+    """從 ESPN summary JSON 提取十二碼次數（計算 npxG）與傳球/防守動作（計算 PPDA）。"""
     teams = summary_json.get("boxscore", {}).get("teams", [])
     if len(teams) < 2:
         return None, None, None, None
@@ -67,13 +49,11 @@ def _parse_espn_npxg_and_ppda(summary_json: dict, base_h_xg: float, base_a_xg: f
         elif side == "away":
             a_id, a_stats = tid, smap
 
-    # 1. 計算雙方十二碼次數並扣除 0.76 xG/球 得到真實 npxG
     h_pens, a_pens = 0, 0
     for ev in summary_json.get("keyEvents", []):
         ev_type = str(ev.get("type", {}).get("text", "")).lower()
         ev_text = str(ev.get("text", "")).lower()
         if "penalty" in ev_type or "penalty" in ev_text:
-            # 排除十二碼大戰（只計算 90 分鐘常規時間內判罰）
             period = ev.get("period", {}).get("number", 1)
             if period <= 2:
                 team_tid = str(ev.get("team", {}).get("id", ""))
@@ -85,7 +65,6 @@ def _parse_espn_npxg_and_ppda(summary_json: dict, base_h_xg: float, base_a_xg: f
     h_npxg = round(max(0.0, (base_h_xg or 0.0) - 0.76 * h_pens), 3) if base_h_xg is not None else None
     a_npxg = round(max(0.0, (base_a_xg or 0.0) - 0.76 * a_pens), 3) if base_a_xg is not None else None
 
-    # 2. 計算 PPDA = 對手總傳球數 / (本方鏟球 + 攔截 + 犯規)
     h_passes = h_stats.get("totalPasses") or h_stats.get("accuratePasses")
     a_passes = a_stats.get("totalPasses") or a_stats.get("accuratePasses")
 
@@ -107,9 +86,9 @@ def _parse_espn_npxg_and_ppda(summary_json: dict, base_h_xg: float, base_a_xg: f
 
 
 def fetch_fotmob_next_data_xg(fotmob_match_url: str) -> dict:
-    """免簽名備援：直接解析 FotMob 網頁內嵌 __NEXT_DATA__ 提取官方 Non-penalty xG"""
+    """免簽名備援：直接解析 FotMob 網頁內嵌 __NEXT_DATA__ 提取官方 Non-penalty xG。"""
     try:
-        resp = requests.get(fotmob_match_url, impersonate="chrome", timeout=15)
+        resp = http_get(fotmob_match_url, timeout=15)
         if resp.status_code != 200:
             return {}
         m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', resp.text)
@@ -140,7 +119,7 @@ def _fetch_espn_date_events(code: str, d_str: str) -> list:
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard?dates={d_str}"
     out = []
     try:
-        resp = requests.get(url, impersonate="chrome", timeout=12)
+        resp = http_get(url, timeout=12)
         if resp.status_code != 200:
             return out
         for ev in resp.json().get("events", []):
@@ -165,7 +144,7 @@ def _fetch_espn_date_events(code: str, d_str: str) -> list:
 
 
 def backfill_npxg_and_ppda(days_back: int = 400):
-    """為近一年（預設 400 天，覆蓋實時模型 365 天回溯窗口）的所有完賽場次補齊 npxG 與 PPDA"""
+    """為近一年（預設 400 天，覆蓋實時模型 365 天回溯窗口）的所有完賽場次補齊 npxG 與 PPDA。"""
     upgrade_db_schema()
     cutoff_dt = datetime.now() - timedelta(days=days_back)
 
@@ -219,18 +198,15 @@ def backfill_npxg_and_ppda(days_back: int = 400):
                     continue
                 if abs((rec["date"] - ev["ev_dt"]).days) > 1:
                     continue
-                sim_h = SequenceMatcher(None, rec["home_team"].lower(), ev["home"].lower()).ratio()
-                sim_a = SequenceMatcher(None, rec["away_team"].lower(), ev["away"].lower()).ratio()
-                if sim_h >= 0.50 or rec["home_team"].lower() in ev["home"].lower():
-                    if sim_a >= 0.50 or rec["away_team"].lower() in ev["away"].lower():
-                        paired.append((rec, ev["ev_id"]))
-                        unmatched.remove(rec)
-                        break
+                if team_similarity(rec["home_team"], ev["home"]) >= 0.72 and team_similarity(rec["away_team"], ev["away"]) >= 0.72:
+                    paired.append((rec, ev["ev_id"]))
+                    unmatched.remove(rec)
+                    break
 
         def _worker(rec_item, eid):
             url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/summary?event={eid}"
             try:
-                r = requests.get(url, impersonate="chrome", timeout=12)
+                r = http_get(url, timeout=12)
                 if r.status_code == 200:
                     hnx, anx, hpp, app = _parse_espn_npxg_and_ppda(r.json(), rec_item["h_xg"], rec_item["a_xg"])
                     return (hnx, anx, hpp, app, rec_item["match_id"])
@@ -243,14 +219,17 @@ def backfill_npxg_and_ppda(days_back: int = 400):
             futs = [pool.submit(_worker, rec, eid) for rec, eid in paired]
             for f in as_completed(futs):
                 res = f.result()
-                if res and res[2] is not None:
+                if res and (res[0] is not None or res[2] is not None):
                     updates.append(res)
 
         if updates:
             conn = sqlite3.connect(DB_PATH)
             cur = conn.cursor()
             cur.executemany(
-                "UPDATE match_stats SET home_npxg = ?, away_npxg = ?, home_ppda = ?, away_ppda = ? WHERE match_id = ?",
+                "UPDATE match_stats SET home_npxg = COALESCE(?, home_npxg), "
+                "away_npxg = COALESCE(?, away_npxg), "
+                "home_ppda = COALESCE(?, home_ppda), "
+                "away_ppda = COALESCE(?, away_ppda) WHERE match_id = ?",
                 updates,
             )
             conn.commit()

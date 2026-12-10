@@ -2,22 +2,35 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
-from curl_cffi import requests
-from scraper import ESPN_LEAGUES, normalize_team
 
-DB_PATH = Path("data/soccer.db")
+try:
+    from config import DB_PATH, ESPN_LEAGUES
+    from http_client import http_get
+    from team_utils import normalize_team
+except ImportError:
+    from src.config import DB_PATH, ESPN_LEAGUES
+    from src.http_client import http_get
+    from src.team_utils import normalize_team
 
 
-def get_auto_rest_days(league: str, home_team: str, away_team: str) -> tuple:
-    """從 SQLite 資料庫自動計算兩隊距離上一場正式比賽的真實休息天數"""
-    if not DB_PATH.exists():
+def get_auto_rest_days(league: str, home_team: str, away_team: str, db_path: Path = None) -> tuple[int, int]:
+    """
+    從 SQLite 資料庫跨全聯賽自動計算兩隊距離上一場正式比賽的真實休息天數
+    （涵蓋本土聯賽與歐聯交叉賽程，避免週中歐聯或週末聯賽被漏算）。
+    """
+    target_db = Path(db_path) if db_path is not None else DB_PATH
+    if not target_db.exists():
         return 6, 6
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(target_db)
     df = pd.read_sql_query(
-        "SELECT date, home_team, away_team, status FROM matches WHERE league = ?",
+        """
+        SELECT league, date, home_team, away_team, status
+        FROM matches
+        WHERE home_team IN (?, ?) OR away_team IN (?, ?)
+        """,
         conn,
-        params=(league,),
+        params=(home_team, away_team, home_team, away_team),
     )
     conn.close()
 
@@ -25,17 +38,24 @@ def get_auto_rest_days(league: str, home_team: str, away_team: str) -> tuple:
         return 6, 6
 
     df["dt"] = pd.to_datetime(df["date"], format="%d/%m/%Y", errors="coerce")
+    df = df.dropna(subset=["dt"])
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # 尋找本場待開賽日期（若無則預設今天）
+    # 優先找本聯賽的待開賽日期；若找不到則預設今天
     sched = df[
         (df["status"] == "scheduled")
         & (df["home_team"] == home_team)
         & (df["away_team"] == away_team)
         & (df["dt"] >= today)
-    ].sort_values("dt")
+    ]
+    if league:
+        lg_sched = sched[sched["league"] == league]
+        if not lg_sched.empty:
+            sched = lg_sched
+    sched = sched.sort_values("dt")
     target_dt = sched.iloc[0]["dt"] if not sched.empty else today
 
+    # 跨全聯賽查詢最近一場已完賽紀錄
     finished = df[(df["status"] == "finished") & (df["dt"] < target_dt)]
 
     def calc_team_rest(team: str) -> int:
@@ -50,7 +70,7 @@ def get_auto_rest_days(league: str, home_team: str, away_team: str) -> tuple:
 
 
 def _map_espn_formation(raw_form: str) -> str:
-    """將 ESPN 陣型字串 (如 '4-3-3', '3-4-2-1') 對應至系統 FORMATION_PROFILES 鍵值"""
+    """將 ESPN 陣型字串 (如 '4-3-3', '3-4-2-1') 對應至系統 FORMATION_PROFILES 鍵值。"""
     f = str(raw_form).strip()
     if f.startswith("4-3-3"):
         return "4-3-3 (高位逼搶/邊路推進)"
@@ -72,7 +92,7 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
     透過 ESPN Scoreboard + Summary Endpoint 自動抓取：
     1. 兩隊當輪傷停名單 (Injuries / Suspensions) 並依位置計算進攻/防守折減係數
     2. 賽前 1 小時官方正選 11 人名單 (Starting XI) 與實際陣型
-    3. 資料庫真實休息天數
+    3. 資料庫真實跨賽事休息天數
     """
     h_rest, a_rest = get_auto_rest_days(league, home_team, away_team)
     result = {
@@ -99,7 +119,7 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
 
     try:
         sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
-        sb_resp = requests.get(sb_url, impersonate="chrome", timeout=12).json()
+        sb_resp = http_get(sb_url, timeout=12).json()
         event_id = None
         for ev in sb_resp.get("events", []):
             comps = ev.get("competitions", [{}])[0].get("competitors", [])
@@ -116,9 +136,8 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
 
         result["found_event"] = True
         sum_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/summary?event={event_id}"
-        sum_data = requests.get(sum_url, impersonate="chrome", timeout=12).json()
+        sum_data = http_get(sum_url, timeout=12).json()
 
-        # 1. 解析官方正選 11 人與實際陣型 (rosters)
         for roster_block in sum_data.get("rosters", []):
             side = roster_block.get("homeAway", "")
             raw_form = roster_block.get("formation", "")
@@ -140,7 +159,6 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
                     result["away_xi"] = starters[:11]
                     result["lineup_confirmed"] = True
 
-        # 2. 解析傷停名單 (injuries) 並依前鋒/中場/後衛計算動態 λ 折減
         def eval_injury_impact(inj_list: list):
             att_penalty = 0.0
             def_penalty = 0.0
@@ -151,7 +169,7 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
                 pos = athlete.get("position", {}).get("abbreviation", "")
                 status = item.get("status", "Out")
                 is_out = any(k in str(status).lower() for k in ["out", "suspend", "injur"])
-                weight = 1.0 if is_out else 0.45  # 確定缺陣權重 1.0，上陣成疑 0.45
+                weight = 1.0 if is_out else 0.45
 
                 if pos in ["F", "FW", "ST", "CF", "LW", "RW"]:
                     att_penalty += 0.045 * weight
@@ -165,7 +183,6 @@ def fetch_match_lineup_and_injuries(league: str, home_team: str, away_team: str)
 
                 formatted.append(f"{name} ({pos or '主力'} - {status})")
 
-            # 進攻折減上限 -15% (最低乘數 0.85)，防守失球風險上限 +12%
             att_mult = round(max(0.85, 1.0 - att_penalty), 3)
             def_mult = round(min(1.12, 1.0 + def_penalty), 3)
             return att_mult, def_mult, formatted

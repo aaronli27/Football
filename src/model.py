@@ -1,11 +1,19 @@
 import sqlite3
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.stats import poisson, nbinom
-from pathlib import Path
+from scipy.special import gammaln
+from scipy.stats import poisson
 
-DB_PATH = Path("data/soccer.db")
+try:
+    from config import DB_PATH
+    from pricing import evaluate_asian_handicap, evaluate_over_under
+except ImportError:
+    from src.config import DB_PATH
+    from src.pricing import evaluate_asian_handicap, evaluate_over_under
+
+DEFAULT_MAX_GOALS = 10
 
 FORMATION_PROFILES = {
     "標準 / 未知": {"att": 1.00, "def": 1.00, "cor": 1.00, "desc": "無額外陣型修正"},
@@ -59,7 +67,7 @@ def get_rest_fatigue_adjustment(home_rest_days: int, away_rest_days: int) -> dic
         if days <= 3:
             return 0.92, 1.07, f"一周雙賽密集疲勞(休{days}天：進攻-8%、防守失球風險+7%)"
         elif days == 4:
-            return 0.96, 1.03, f"短休調整(休4天：進攻-4%、防守風險+3%)"
+            return 0.96, 1.03, "短休調整(休4天：進攻-4%、防守風險+3%)"
         elif days >= 10:
             return 0.98, 1.00, f"長休復出(休{days}天：比賽節奏略慢-2%)"
         return 1.00, 1.00, f"體能充沛(休{days}天：正常基準)"
@@ -82,8 +90,10 @@ class PoissonMatchPredictor:
         half_life_days: float = 45.0,
         shrinkage_prior: float = 1.5,
         lookback_days: int = 365,
+        db_path: Path = None,
     ):
         self.league = league
+        self.db_path = Path(db_path) if db_path is not None else DB_PATH
         self.goal_weight = goal_weight
         self.xg_weight = 1.0 - goal_weight
         self.xi = np.log(2) / half_life_days
@@ -102,6 +112,7 @@ class PoissonMatchPredictor:
         self.team_ppda = {}
         self.avg_home_corners = 5.2
         self.avg_away_corners = 4.5
+        self.avg_league_goals = 2.65
         self._fit()
 
     @staticmethod
@@ -119,13 +130,20 @@ class PoissonMatchPredictor:
     def _compute_dynamic_elo(self, df: pd.DataFrame) -> dict:
         sorted_df = df.sort_values("dt").reset_index(drop=True)
         elos = {t: 1500.0 for t in self.teams}
+        last_dt = {}
         k_base = 24.0
 
         for _, row in sorted_df.iterrows():
-            h, a = row["home_team"], row["away_team"]
+            h, a, dt = row["home_team"], row["away_team"], row["dt"]
             hg, ag = row["home_goals"], row["away_goals"]
             if pd.isna(hg) or pd.isna(ag):
                 continue
+
+            # 休賽季回歸均值（間隔超過 35 天向 1500 基準收斂 25%）
+            if pd.notna(dt):
+                for team in (h, a):
+                    if team in last_dt and (dt - last_dt[team]).days > 35:
+                        elos[team] = 0.75 * elos[team] + 0.25 * 1500.0
 
             dr = (elos[h] + 65.0) - elos[a]
             exp_h = 1.0 / (1.0 + 10.0 ** (-dr / 400.0))
@@ -136,34 +154,42 @@ class PoissonMatchPredictor:
             delta = k_base * g_mult * (actual_h - exp_h)
             elos[h] += delta
             elos[a] -= delta
+            if pd.notna(dt):
+                last_dt[h] = dt
+                last_dt[a] = dt
 
         return elos
 
     def _fit(self):
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(self.db_path)
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(match_stats)")
         cols = {row[1] for row in cur.fetchall()}
 
+        has_rc = "home_red_cards" in cols and "away_red_cards" in cols
+        rc_sel = "s.home_red_cards, s.away_red_cards" if has_rc else "NULL AS home_red_cards, NULL AS away_red_cards"
+
         if "home_npxg" in cols and "home_ppda" in cols:
-            query = """
+            query = f"""
             SELECT m.match_id, m.date, m.home_team, m.away_team, m.home_goals, m.away_goals,
                 COALESCE(s.home_npxg, s.home_xg) AS home_xg,
                 COALESCE(s.away_npxg, s.away_xg) AS away_xg,
                 s.home_shots, s.away_shots, s.home_sot, s.away_sot,
                 s.home_corners, s.away_corners,
-                s.home_ppda, s.away_ppda
+                s.home_ppda, s.away_ppda,
+                {rc_sel}
             FROM matches m
             LEFT JOIN match_stats s ON m.match_id = s.match_id
             WHERE m.league = ? AND m.status = 'finished'
             """
         else:
-            query = """
+            query = f"""
             SELECT m.match_id, m.date, m.home_team, m.away_team, m.home_goals, m.away_goals,
                 s.home_xg, s.away_xg,
                 s.home_shots, s.away_shots, s.home_sot, s.away_sot,
                 s.home_corners, s.away_corners,
-                NULL AS home_ppda, NULL AS away_ppda
+                NULL AS home_ppda, NULL AS away_ppda,
+                {rc_sel}
             FROM matches m
             LEFT JOIN match_stats s ON m.match_id = s.match_id
             WHERE m.league = ? AND m.status = 'finished'
@@ -176,15 +202,19 @@ class PoissonMatchPredictor:
             raise ValueError(f"資料庫中找不到聯賽 {self.league} 的已完賽數據，請先執行 scraper.py")
 
         df["dt"] = pd.to_datetime(df["date"], format="%d/%m/%Y", errors="coerce")
+        df = df.dropna(subset=["dt"])
         max_dt = df["dt"].max()
         df["days_ago"] = (max_dt - df["dt"]).dt.days.fillna(0).clip(lower=0)
         df = df[df["days_ago"] <= self.lookback_days].copy()
         df["weight"] = np.exp(-self.xi * df["days_ago"])
+        # 紅牌異常場次降權（10 打 11 易出現非對稱大比分，降至 0.65 權重保護真實 11v11 戰力）
+        has_red = (df["home_red_cards"].fillna(0) > 0) | (df["away_red_cards"].fillna(0) > 0)
+        df.loc[has_red, "weight"] *= 0.65
 
         self.teams = sorted(list(set(df["home_team"]).union(set(df["away_team"]))))
         self.elo_ratings = self._compute_dynamic_elo(df)
+        self.avg_league_goals = float((df["home_goals"] + df["away_goals"]).mean())
 
-        # 融合實際入球與純運動戰 npxG 作為有效火力指標，消除十二碼與運氣雜訊
         df["y_home"] = np.where(
             df["home_xg"].notna(),
             self.goal_weight * df["home_goals"] + self.xg_weight * df["home_xg"],
@@ -274,7 +304,6 @@ class PoissonMatchPredictor:
             self.avg_home_corners = (cor_df["home_corners"] * cor_df["weight"]).sum() / cor_w
             self.avg_away_corners = (cor_df["away_corners"] * cor_df["weight"]).sum() / cor_w
 
-        # 計算各隊近一年時間衰減 PPDA（預設基準 11.5）
         self.team_ppda = {}
         for team in self.teams:
             h_rows = df[(df["home_team"] == team) & (df["home_ppda"].notna())]
@@ -339,34 +368,58 @@ class PoissonMatchPredictor:
         return pd.DataFrame(rows).sort_values("動態 Elo", ascending=False).reset_index(drop=True)
 
     @staticmethod
-    def _nbinom_matrix(lam_h: float, mu_a: float, max_goals: int = 6, dispersion: float = 0.16) -> np.ndarray:
+    def _poisson_pmf_vec(lam: float, max_goals: int) -> np.ndarray:
+        k = np.arange(max_goals, dtype=float)
+        lam_safe = max(1e-9, float(lam))
+        return np.exp(-lam_safe + k * np.log(lam_safe) - gammaln(k + 1.0))
+
+    @staticmethod
+    def _nbinom_pmf_vec(lam: float, max_goals: int, dispersion: float = 0.16) -> np.ndarray:
+        k = np.arange(max_goals, dtype=float)
         r = 1.0 / dispersion
-        p_h = r / (r + lam_h)
-        p_a = r / (r + mu_a)
-        h_probs = [nbinom.pmf(i, r, p_h) for i in range(max_goals)]
-        a_probs = [nbinom.pmf(j, r, p_a) for j in range(max_goals)]
+        lam_safe = max(1e-9, float(lam))
+        p = r / (r + lam_safe)
+        log_pmf = gammaln(k + r) - gammaln(r) - gammaln(k + 1.0) + r * np.log(p) + k * np.log(1.0 - p)
+        return np.exp(log_pmf)
+
+    @classmethod
+    def _nbinom_matrix(cls, lam_h: float, mu_a: float, max_goals: int = DEFAULT_MAX_GOALS, dispersion: float = 0.16) -> np.ndarray:
+        h_probs = cls._nbinom_pmf_vec(lam_h, max_goals, dispersion=dispersion)
+        a_probs = cls._nbinom_pmf_vec(mu_a, max_goals, dispersion=dispersion)
         mat = np.outer(h_probs, a_probs)
         return mat / mat.sum()
 
-    def get_score_matrix(self, home_team: str, away_team: str, max_goals: int = 6) -> tuple:
+    @classmethod
+    def build_blended_matrix(
+        cls,
+        lam_home: float,
+        mu_away: float,
+        rho: float = -0.08,
+        nb_weight: float = 0.15,
+        max_goals: int = DEFAULT_MAX_GOALS,
+    ) -> np.ndarray:
+        h_pmf = cls._poisson_pmf_vec(lam_home, max_goals)
+        a_pmf = cls._poisson_pmf_vec(mu_away, max_goals)
+        dc_mat = np.outer(h_pmf, a_pmf)
+        if max_goals >= 2:
+            dc_mat[0, 0] *= max(0.0, 1.0 - lam_home * mu_away * rho)
+            dc_mat[0, 1] *= max(0.0, 1.0 + lam_home * rho)
+            dc_mat[1, 0] *= max(0.0, 1.0 + mu_away * rho)
+            dc_mat[1, 1] *= max(0.0, 1.0 - rho)
+        dc_mat /= dc_mat.sum()
+
+        nb_mat = cls._nbinom_matrix(lam_home, mu_away, max_goals=max_goals, dispersion=0.18)
+        blended = (1.0 - nb_weight) * dc_mat + nb_weight * nb_mat
+        return blended / blended.sum()
+
+    def get_score_matrix(self, home_team: str, away_team: str, max_goals: int = DEFAULT_MAX_GOALS) -> tuple:
         if home_team not in self.home_alpha or away_team not in self.away_alpha:
             raise ValueError(f"找不到球隊：{home_team} 或 {away_team}")
 
         lam_home = self.home_alpha[home_team] * self.away_beta[away_team] * self.gamma
         mu_away = self.away_alpha[away_team] * self.home_beta[home_team]
-
-        dc_mat = np.zeros((max_goals, max_goals))
-        for i in range(max_goals):
-            for j in range(max_goals):
-                p_base = poisson.pmf(i, lam_home) * poisson.pmf(j, mu_away)
-                dc_mat[i, j] = p_base * max(0.0, self._tau(i, j, lam_home, mu_away, self.rho))
-        dc_mat /= dc_mat.sum()
-
         nb_weight = 0.45 if (self.league == "GER-Bundesliga" or (lam_home + mu_away) > 3.10) else 0.15
-        nb_mat = self._nbinom_matrix(lam_home, mu_away, max_goals=max_goals, dispersion=0.18)
-        blended_matrix = (1.0 - nb_weight) * dc_mat + nb_weight * nb_mat
-        blended_matrix /= blended_matrix.sum()
-
+        blended_matrix = self.build_blended_matrix(lam_home, mu_away, rho=self.rho, nb_weight=nb_weight, max_goals=max_goals)
         return blended_matrix, lam_home, mu_away
 
     def predict_match(
@@ -378,7 +431,7 @@ class PoissonMatchPredictor:
         home_formation: str = "標準 / 未知",
         away_formation: str = "標準 / 未知",
         injury_adj: dict = None,
-        max_goals: int = 6,
+        max_goals: int = DEFAULT_MAX_GOALS,
     ) -> dict:
         if home_team not in self.home_alpha or away_team not in self.away_alpha:
             raise ValueError(f"找不到球隊：{home_team} 或 {away_team}")
@@ -396,7 +449,6 @@ class PoissonMatchPredictor:
         lam_home = base_lam_h * rest_adj["h_lambda_mult"] * form_adj["h_lambda_mult"] * h_inj_mult
         mu_away = base_mu_a * rest_adj["a_lambda_mult"] * form_adj["a_lambda_mult"] * a_inj_mult
 
-        # PPDA 高位逼搶對碰節奏微調
         h_ppda = self.team_ppda.get(home_team, 11.5)
         a_ppda = self.team_ppda.get(away_team, 11.5)
         if h_ppda < 9.5 and a_ppda < 9.5:
@@ -410,18 +462,9 @@ class PoissonMatchPredictor:
         else:
             press_note = f"⚖️ 壓迫強度均衡（主 PPDA {h_ppda} vs 客 PPDA {a_ppda}，數值越低代表前場逼搶越兇）"
 
-        dc_mat = np.zeros((max_goals, max_goals))
-        for i in range(max_goals):
-            for j in range(max_goals):
-                p_base = poisson.pmf(i, lam_home) * poisson.pmf(j, mu_away)
-                dc_mat[i, j] = p_base * max(0.0, self._tau(i, j, lam_home, mu_away, self.rho))
-        dc_mat /= dc_mat.sum()
-
         is_high_var = (self.league == "GER-Bundesliga") or ((lam_home + mu_away) > 3.10)
         nb_weight = 0.45 if is_high_var else 0.15
-        nb_mat = self._nbinom_matrix(lam_home, mu_away, max_goals=max_goals, dispersion=0.18)
-        matrix = (1.0 - nb_weight) * dc_mat + nb_weight * nb_mat
-        matrix /= matrix.sum()
+        matrix = self.build_blended_matrix(lam_home, mu_away, rho=self.rho, nb_weight=nb_weight, max_goals=max_goals)
 
         h_stats = self.team_stats[home_team]
         a_stats = self.team_stats[away_team]
@@ -483,29 +526,34 @@ class PoissonMatchPredictor:
         return float(1.0 - poisson.cdf(int(np.floor(line)), exp_total_corners))
 
     @staticmethod
-    def evaluate_asian_handicap_ev(matrix: np.ndarray, line: float, odd: float, side: str = "home") -> dict:
-        max_g = matrix.shape[0]
-        ev = 0.0
-        p_win_full, p_win_half, p_push = 0.0, 0.0, 0.0
-        for i in range(max_g):
-            for j in range(max_g):
-                p = matrix[i, j]
-                diff = (i - j + line) if side == "home" else (j - i - line)
-                if diff >= 0.5:
-                    ret = odd - 1.0
-                    p_win_full += p
-                elif np.isclose(diff, 0.25):
-                    ret = (odd - 1.0) * 0.5
-                    p_win_half += p
-                elif np.isclose(diff, 0.0):
-                    ret = 0.0
-                    p_push += p
-                elif np.isclose(diff, -0.25):
-                    ret = -0.5
-                else:
-                    ret = -1.0
-                ev += p * ret
-        return {"ev": float(ev), "p_win_full": p_win_full, "p_win_half": p_win_half, "p_push": p_push}
+    def evaluate_asian_handicap_ev(
+        matrix: np.ndarray,
+        line: float,
+        odd: float,
+        side: str = "home",
+        opp_odd: float = None,
+        mod_w: float = None,
+    ) -> dict:
+        """
+        評估亞洲讓球 EV（line 永遠為主隊視角盤口）。
+        若提供 opp_odd 與 mod_w，會執行市場去水融合校準。
+        """
+        if side == "home":
+            home_odd, away_odd = odd, (opp_odd if opp_odd is not None else 0.0)
+        else:
+            home_odd, away_odd = (opp_odd if opp_odd is not None else 0.0), odd
+        return evaluate_asian_handicap(matrix, line, home_odd, away_odd, side=side, mod_w=mod_w)
+
+    @staticmethod
+    def evaluate_ou_ev(
+        matrix: np.ndarray,
+        line: float,
+        over_odd: float,
+        under_odd: float,
+        side: str = "over",
+        mod_w: float = 0.30,
+    ) -> dict:
+        return evaluate_over_under(matrix, line, over_odd, under_odd, side=side, mod_w=mod_w)
 
     @staticmethod
     def evaluate_hhad_probs(matrix: np.ndarray, handicap: int) -> dict:
@@ -520,7 +568,7 @@ class PoissonMatchPredictor:
                     p_d += matrix[i, j]
                 else:
                     p_a += matrix[i, j]
-        return {"讓球主勝": p_h, "讓球和": p_d, "讓球客勝": p_a}
+        return {"讓球主勝": float(p_h), "讓球和": float(p_d), "讓球客勝": float(p_a)}
 
 
 def analyze_in_play_match(
@@ -540,10 +588,19 @@ def analyze_in_play_match(
     a_dangerous: int,
     h_big_chances: int,
     a_big_chances: int,
+    pre_lam_h: float = 1.45,
+    pre_lam_a: float = 1.15,
+    h_red_cards: int = 0,
+    a_red_cards: int = 0,
 ) -> dict:
-    elapsed = max(1, min(90, minute))
+    """
+    貝氏先驗平滑走地模型：
+    結合賽前預期入球先驗 (pre_lam_h / pre_lam_a) 與場上即時 Live xG，
+    解決開賽前 20 分鐘線性外推爆衝問題，並納入紅牌人數差修正。
+    """
+    elapsed = max(1, min(90, int(minute)))
     rem_mins = max(1, 90 - elapsed)
-    late_boost = 1.15 if elapsed >= 65 else 1.02
+    late_boost = 1.12 if elapsed >= 65 else 1.02
 
     h_other_sot = max(0, h_sot - h_big_chances)
     h_off_shots = max(0, h_shots - h_sot)
@@ -560,38 +617,63 @@ def analyze_in_play_match(
     h_dom_pct = (h_mom / total_mom) * 100.0
     a_dom_pct = 100.0 - h_dom_pct
 
-    rate_h = (live_xg_h / elapsed) * late_boost
-    rate_a = (live_xg_a / elapsed) * late_boost
+    # 貝氏先驗平滑（等效先驗權重 35 分鐘，隨比賽進行平滑過渡至即時場上速率）
+    prior_mins = 35.0
+    prior_rate_h = max(0.2, float(pre_lam_h)) / 90.0
+    prior_rate_a = max(0.2, float(pre_lam_a)) / 90.0
+    rate_h = ((live_xg_h + prior_mins * prior_rate_h) / (elapsed + prior_mins)) * late_boost
+    rate_a = ((live_xg_a + prior_mins * prior_rate_a) / (elapsed + prior_mins)) * late_boost
 
-    if h_goals <= a_goals and h_dom_pct >= 62.0:
-        rate_h *= 1.15
-    if a_goals <= h_goals and a_dom_pct >= 62.0:
-        rate_a *= 1.15
+    # 紅牌修正（每少打一人：己方進攻 *0.78，對手進攻 *1.24）
+    h_red = max(0, int(h_red_cards))
+    a_red = max(0, int(a_red_cards))
+    if h_red > 0:
+        rate_h *= 0.78 ** h_red
+        rate_a *= 1.24 ** h_red
+    if a_red > 0:
+        rate_a *= 0.78 ** a_red
+        rate_h *= 1.24 ** a_red
+
+    # 比賽進入 30 分鐘後，若落後/平手且場上壓制力強才給予追分加成（避免開賽初段雜訊放大）
+    if elapsed >= 30:
+        if h_goals <= a_goals and h_dom_pct >= 62.0:
+            rate_h *= 1.12
+        if a_goals <= h_goals and a_dom_pct >= 62.0:
+            rate_a *= 1.12
 
     rem_lam_h = rate_h * rem_mins
     rem_lam_a = rate_a * rem_mins
     rem_total_goals = rem_lam_h + rem_lam_a
 
-    cor_rate = ((h_corners + a_corners) / elapsed) * (1.12 if elapsed >= 65 else 1.0)
+    # 角球同樣套用溫和先驗（預設全場 9.5 角球）避免前 10 分鐘失真
+    prior_cor_rate = 9.5 / 90.0
+    cor_rate = ((h_corners + a_corners + 20.0 * prior_cor_rate) / (elapsed + 20.0)) * (1.10 if elapsed >= 65 else 1.0)
     rem_corners = cor_rate * rem_mins
 
-    mat = np.outer([poisson.pmf(i, rem_lam_h) for i in range(5)], [poisson.pmf(j, rem_lam_a) for j in range(5)])
+    max_rem = 7
+    mat = np.outer([poisson.pmf(i, rem_lam_h) for i in range(max_rem)], [poisson.pmf(j, rem_lam_a) for j in range(max_rem)])
+    mat /= mat.sum()
     p_next_goal_any = 1.0 - float(mat[0, 0])
     p_rem_over_05 = p_next_goal_any
     p_rem_over_15 = 1.0 - float(mat[0, 0] + mat[1, 0] + mat[0, 1])
 
     p_final_h, p_final_d, p_final_a = 0.0, 0.0, 0.0
-    for i in range(5):
-        for j in range(5):
+    for i in range(max_rem):
+        for j in range(max_rem):
             fh, fa = h_goals + i, a_goals + j
             if fh > fa:
-                p_final_h += mat[i, j]
+                p_final_h += float(mat[i, j])
             elif fh == fa:
-                p_final_d += mat[i, j]
+                p_final_d += float(mat[i, j])
             else:
-                p_final_a += mat[i, j]
+                p_final_a += float(mat[i, j])
 
     signals = []
+    if h_red > a_red:
+        signals.append(f"🟥 **人數劣勢警示**：主隊少打 {h_red - a_red} 人，防守失球風險大幅上升，慎防客隊反撲。")
+    elif a_red > h_red:
+        signals.append(f"🟥 **人數優勢訊號**：客隊少打 {a_red - h_red} 人，主隊進攻空間與大球機率顯著上升。")
+
     if h_dom_pct >= 65.0 and (live_xg_h - live_xg_a) >= 0.45:
         if h_goals <= a_goals:
             signals.append(f"🔥 **強烈建議：走地主隊讓球 / 主隊下一球**（主隊場上壓制力達 {h_dom_pct:.0f}%，Live xG {live_xg_h:.2f} vs {live_xg_a:.2f} 卻未領先，存在明顯『得勢未得分』價值）")

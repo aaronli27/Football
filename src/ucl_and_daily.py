@@ -1,52 +1,33 @@
-import sqlite3
-from datetime import datetime
-from pathlib import Path
 import numpy as np
-import pandas as pd
-from scipy.stats import poisson
-from model import (
-    PoissonMatchPredictor,
-    get_formation_matchup_adjustment,
-    get_rest_fatigue_adjustment,
-)
 
-DB_PATH = Path("data/soccer.db")
+try:
+    from config import ALL_DOMESTIC_LEAGUES, DB_PATH, LEAGUE_STRENGTH
+    from model import (
+        DEFAULT_MAX_GOALS,
+        PoissonMatchPredictor,
+        get_formation_matchup_adjustment,
+        get_rest_fatigue_adjustment,
+    )
+except ImportError:
+    from src.config import ALL_DOMESTIC_LEAGUES, DB_PATH, LEAGUE_STRENGTH
+    from src.model import (
+        DEFAULT_MAX_GOALS,
+        PoissonMatchPredictor,
+        get_formation_matchup_adjustment,
+        get_rest_fatigue_adjustment,
+    )
 
-LEAGUES = [
-    "ENG-Premier League",
-    "ENG-Championship",
-    "ESP-La Liga",
-    "GER-Bundesliga",
-    "ITA-Serie A",
-    "FRA-Ligue 1",
-    "NED-Eredivisie",
-    "POR-Primeira Liga",
-    "JPN-J1 League",
-    "KOR-K League 1",
-]
-
-# 跨聯賽歐戰相對實力係數（結合歐足聯近五年系數與 Opta 聯賽強度評級，以英超 1.00 為基準）
-LEAGUE_STRENGTH = {
-    "ENG-Premier League": 1.00,
-    "ESP-La Liga":        0.96,
-    "GER-Bundesliga":     0.95,
-    "ITA-Serie A":        0.95,
-    "FRA-Ligue 1":        0.91,
-    "POR-Primeira Liga":  0.86,
-    "NED-Eredivisie":     0.85,
-    "ENG-Championship":   0.82,
-    "JPN-J1 League":      0.78,
-    "KOR-K League 1":     0.76,
-}
+LEAGUES = ALL_DOMESTIC_LEAGUES
 
 
 class CrossLeagueUCLPredictor:
-    def __init__(self):
+    def __init__(self, db_path=None):
+        self.db_path = db_path or DB_PATH
         self.league_models = {}
         self.team_to_league = {}
         for lg in LEAGUES:
             try:
-                m = PoissonMatchPredictor(league=lg, goal_weight=0.4, half_life_days=45.0)
+                m = PoissonMatchPredictor(league=lg, goal_weight=0.4, half_life_days=45.0, db_path=self.db_path)
                 self.league_models[lg] = m
                 for t in m.list_teams():
                     self.team_to_league[t] = lg
@@ -63,7 +44,7 @@ class CrossLeagueUCLPredictor:
         home_formation: str = "標準 / 未知",
         away_formation: str = "標準 / 未知",
         injury_adj: dict = None,
-        max_goals: int = 6,
+        max_goals: int = DEFAULT_MAX_GOALS,
     ) -> dict:
         if home_team not in self.team_to_league or away_team not in self.team_to_league:
             raise ValueError(f"找不到歐聯參賽隊伍所屬聯賽：{home_team} 或 {away_team}")
@@ -76,7 +57,11 @@ class CrossLeagueUCLPredictor:
         h_coeff = LEAGUE_STRENGTH.get(h_lg, 0.90)
         a_coeff = LEAGUE_STRENGTH.get(a_lg, 0.90)
 
-        # 1. 中立場模式：主客場攻守參數取雙向平均，並消除主場優勢係數 gamma
+        # 將兩聯賽各自的平均進球水準標準化回歐戰基準（避免高進球聯賽的 beta 直接扭曲跨聯賽 λ）
+        ucl_base_goals = 2.80
+        h_lg_scale = np.sqrt(ucl_base_goals / max(1.8, h_mod.avg_league_goals))
+        a_lg_scale = np.sqrt(ucl_base_goals / max(1.8, a_mod.avg_league_goals))
+
         if neutral_venue:
             raw_h_att = 0.5 * (h_mod.home_alpha[home_team] + h_mod.away_alpha[home_team])
             raw_h_def = 0.5 * (h_mod.home_beta[home_team] + h_mod.away_beta[home_team])
@@ -88,18 +73,16 @@ class CrossLeagueUCLPredictor:
             raw_h_def = h_mod.home_beta[home_team]
             raw_a_att = a_mod.away_alpha[away_team]
             raw_a_def = a_mod.away_beta[away_team]
-            # 歐戰主場氣氛加成略高於本土聯賽 (+2%)
             gamma_eff = ((h_mod.gamma + a_mod.gamma) / 2.0) * 1.02
 
-        h_att = raw_h_att * h_coeff
-        h_def = raw_h_def / h_coeff
-        a_att = raw_a_att * a_coeff
-        a_def = raw_a_def / a_coeff
+        h_att = raw_h_att * h_coeff * h_lg_scale
+        h_def = (raw_h_def / h_coeff) * h_lg_scale
+        a_att = raw_a_att * a_coeff * a_lg_scale
+        a_def = (raw_a_def / a_coeff) * a_lg_scale
 
         base_lam_h = h_att * a_def * gamma_eff
         base_mu_a = a_att * h_def
 
-        # 2. 體能休息天數、陣型對碰與歐聯傷停修正
         rest_adj = get_rest_fatigue_adjustment(home_rest_days, away_rest_days)
         form_adj = get_formation_matchup_adjustment(home_formation, away_formation)
         inj = injury_adj or {"h_att_mult": 1.0, "h_def_mult": 1.0, "a_att_mult": 1.0, "a_def_mult": 1.0}
@@ -109,7 +92,6 @@ class CrossLeagueUCLPredictor:
         lam_home = base_lam_h * rest_adj["h_lambda_mult"] * form_adj["h_lambda_mult"] * h_inj_mult
         mu_away = base_mu_a * rest_adj["a_lambda_mult"] * form_adj["a_lambda_mult"] * a_inj_mult
 
-        # 3. PPDA 高位逼搶對碰節奏微調
         h_ppda = getattr(h_mod, "team_ppda", {}).get(home_team, 11.5)
         a_ppda = getattr(a_mod, "team_ppda", {}).get(away_team, 11.5)
         if h_ppda < 9.5 and a_ppda < 9.5:
@@ -123,22 +105,12 @@ class CrossLeagueUCLPredictor:
         else:
             press_note = f"⚖️ 壓迫強度均衡（主 PPDA {h_ppda} vs 客 PPDA {a_ppda}）"
 
-        # 4. Dixon-Coles + 負二項厚尾混合波膽矩陣（高入球預期對決自動提高厚尾權重）
         avg_rho = (h_mod.rho + a_mod.rho) / 2.0
-        dc_mat = np.zeros((max_goals, max_goals))
-        for i in range(max_goals):
-            for j in range(max_goals):
-                p_base = poisson.pmf(i, lam_home) * poisson.pmf(j, mu_away)
-                tau = PoissonMatchPredictor._tau(i, j, lam_home, mu_away, avg_rho)
-                dc_mat[i, j] = p_base * max(0.0, tau)
-        dc_mat /= dc_mat.sum()
-
         nb_weight = 0.40 if (lam_home + mu_away) > 3.05 else 0.18
-        nb_mat = PoissonMatchPredictor._nbinom_matrix(lam_home, mu_away, max_goals=max_goals, dispersion=0.18)
-        matrix = (1.0 - nb_weight) * dc_mat + nb_weight * nb_mat
-        matrix /= matrix.sum()
+        matrix = PoissonMatchPredictor.build_blended_matrix(
+            lam_home, mu_away, rho=avg_rho, nb_weight=nb_weight, max_goals=max_goals
+        )
 
-        # 5. 跨聯賽預期角球計算
         h_st = h_mod.team_stats[home_team]
         a_st = a_mod.team_stats[away_team]
         avg_hc = 0.5 * (h_mod.avg_home_corners + a_mod.avg_home_corners)
@@ -157,7 +129,6 @@ class CrossLeagueUCLPredictor:
             exp_away_corners = a_st["away_cor_att"] * h_st["home_cor_def"] * avg_ac * form_adj["cor_mult"]
         exp_total_corners = exp_home_corners + exp_away_corners
 
-        # 6. 跨聯賽標準化 Elo（按聯賽強弱係數折算基準分）
         adj_h_elo = round(h_mod.elo_ratings[home_team] + (h_coeff - 1.0) * 600.0, 0)
         adj_a_elo = round(a_mod.elo_ratings[away_team] + (a_coeff - 1.0) * 600.0, 0)
 

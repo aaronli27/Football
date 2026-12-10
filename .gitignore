@@ -2,5 +2,9 @@ venv/
 __pycache__/
 *.pyc
 .env
+.pytest_cache/
 data/*.db-wal
 data/*.db-shm
+data/sim_ledger.db
+data/five_dim_features.csv
+data/residual_features_enriched.csv

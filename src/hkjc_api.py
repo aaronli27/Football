@@ -1,6 +1,12 @@
-import difflib
 import time
 from curl_cffi import requests
+
+try:
+    from http_client import http_post_json
+    from team_utils import parse_handicap_line, team_similarity
+except ImportError:
+    from src.http_client import http_post_json
+    from src.team_utils import parse_handicap_line, team_similarity
 
 HKJC_BASE_PAGE = "https://bet.hkjc.com/ch/football/allodds"
 HKJC_POST_URL = "https://info.cld.hkjc.com/graphql/base/"
@@ -49,62 +55,12 @@ WHITELISTED_ALL_ODDS_TYPES = [
     "CEH", "CEA",
 ]
 
-TEAM_ALIASES = {
-    "man city": "manchester city",
-    "man utd": "manchester united",
-    "manchester utd": "manchester united",
-    "spurs": "tottenham",
-    "tottenham hotspur": "tottenham",
-    "newcastle utd": "newcastle",
-    "nottm forest": "nott'm forest",
-    "nottingham forest": "nott'm forest",
-    "wolves": "wolverhampton",
-    "wolverhampton wanderers": "wolverhampton",
-    "brighton & hove albion": "brighton",
-    "west ham united": "west ham",
-    "sheff utd": "sheffield united",
-    "sheff wed": "sheffield weds",
-    "athletic bilbao": "ath bilbao",
-    "atletico madrid": "ath madrid",
-    "real sociedad": "sociedad",
-    "real betis": "betis",
-    "celta vigo": "celta",
-    "bayer leverkusen": "leverkusen",
-    "borussia dortmund": "dortmund",
-    "eintracht frankfurt": "ein frankfurt",
-    "borussia monchengladbach": "m'gladbach",
-    "inter milan": "inter",
-    "ac milan": "milan",
-    "as roma": "roma",
-    "psg": "paris sg",
-    "paris saint-germain": "paris sg",
-    "sporting lisbon": "sp lisbon",
-    "sporting cp": "sp lisbon",
-}
-
 ACTIVE_CODES_USED = []
 _MEM_CACHE = {"ts": 0.0, "data": []}
 
 
-def _norm_team_name(name: str) -> str:
-    s = name.lower().strip()
-    return TEAM_ALIASES.get(s, s)
-
-
 def _parse_condition_line(cond: str) -> float:
-    if not cond:
-        return 0.0
-    s = str(cond).strip().replace("[", "").replace("]", "")
-    if "/" in s:
-        parts = s.split("/")
-        try:
-            return round((float(parts[0]) + float(parts[1])) / 2.0, 2)
-        except Exception:
-            return 0.0
-    try:
-        return float(s)
-    except Exception:
-        return 0.0
+    return parse_handicap_line(cond)
 
 
 def _post_gql(session: requests.Session, odds_types: list, start_idx=1, end_idx=60, match_ids=None) -> dict:
@@ -128,7 +84,13 @@ def _post_gql(session: requests.Session, odds_types: list, start_idx=1, end_idx=
         "variables": variables,
         "query": EXACT_MATCH_ODDS_QUERY,
     }
-    resp = session.post(HKJC_POST_URL, headers=HKJC_HEADERS, json=payload, timeout=18)
+    try:
+        resp = session.post(HKJC_POST_URL, headers=HKJC_HEADERS, json=payload, timeout=18)
+    except Exception as e:
+        if "ssl" in str(e).lower() or "curl: (60)" in str(e).lower():
+            resp = http_post_json(HKJC_POST_URL, payload=payload, headers=HKJC_HEADERS, timeout=18)
+        else:
+            raise
     if resp.status_code != 200:
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:160]}")
     data = resp.json()
@@ -253,7 +215,7 @@ def _parse_matches_payload(raw_matches: list) -> list:
 
 
 def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) -> list:
-    """直連 HKJC GraphQL 接口，使用官方 47 彩池白名單一次拉取全玩法即時賠率"""
+    """直連 HKJC GraphQL 接口，使用官方 47 彩池白名單一次拉取全玩法即時賠率。"""
     global ACTIVE_CODES_USED
     now = time.time()
     if not force_refresh and _MEM_CACHE["data"] and (now - _MEM_CACHE["ts"] < 180):
@@ -266,7 +228,6 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
         pass
 
     raw_matches = []
-    # 通道 A：直接用官方 47 彩池白名單陣列分頁拉取（每頁 30 場避免單次封包過大）
     try:
         for start in range(1, max_matches + 1, 30):
             end = min(start + 29, max_matches)
@@ -278,7 +239,6 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
             if len(chunk) < 30:
                 break
     except Exception:
-        # 通道 B：先以 HAD 取得賽程內部 ID，再以官方 matchIds 陣列模式批次拉取 47 彩池
         raw_matches = []
         had_res = _post_gql(session, ["HAD"], start_idx=1, end_idx=max_matches, match_ids=None)
         base_matches = had_res.get("data", {}).get("matches") or []
@@ -318,29 +278,18 @@ def fetch_hkjc_live_matches(max_matches: int = 60, force_refresh: bool = False) 
 
 
 def find_hkjc_match_odds(home_team: str, away_team: str, hkjc_matches: list = None) -> dict:
-    """根據主客隊名稱自動模糊匹配馬會即時賠率字典"""
+    """根據主客隊名稱自動模糊匹配馬會即時賠率字典。"""
     if hkjc_matches is None:
         hkjc_matches = fetch_hkjc_live_matches()
-
-    target_h = _norm_team_name(home_team)
-    target_a = _norm_team_name(away_team)
 
     best_item = None
     best_score = 0.0
 
     for item in hkjc_matches:
-        jh = _norm_team_name(item["home_en"])
-        ja = _norm_team_name(item["away_en"])
-
-        sh = difflib.SequenceMatcher(None, target_h, jh).ratio()
-        sa = difflib.SequenceMatcher(None, target_a, ja).ratio()
-        if target_h in jh or jh in target_h:
-            sh = max(sh, 0.88)
-        if target_a in ja or ja in target_a:
-            sa = max(sa, 0.88)
-
+        sh = team_similarity(home_team, item.get("home_en", ""))
+        sa = team_similarity(away_team, item.get("away_en", ""))
         score = 0.5 * (sh + sa)
-        if sh >= 0.72 and sa >= 0.72 and score > best_score:
+        if sh >= 0.74 and sa >= 0.74 and score > best_score:
             best_score = score
             best_item = item
 
@@ -350,14 +299,3 @@ def find_hkjc_match_odds(home_team: str, away_team: str, hkjc_matches: list = No
         res["hkjc_label"] = f"{best_item['home_ch']} vs {best_item['away_ch']} ({best_item['hkjc_id']})"
         return res
     return {}
-
-
-if __name__ == "__main__":
-    items = fetch_hkjc_live_matches(max_matches=60, force_refresh=True)
-    print(f"✅ 成功直連 HKJC 官方 GraphQL！解鎖目標彩池: {ACTIVE_CODES_USED}，共抓到 {len(items)} 場賽事：")
-    for it in items[:10]:
-        print(
-            f"  [{it['hkjc_id']}] {it['league_ch']} | "
-            f"{it['home_ch']} ({it['home_en']}) vs {it['away_ch']} ({it['away_en']}) "
-            f"-> {it['flat_odds']}"
-        )

@@ -1,0 +1,42 @@
+{
+  "ENG-Premier League": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.058
+  },
+  "ENG-Championship": {
+    "mod_w_1x2": 0.081,
+    "ou_mod_w": 0.25
+  },
+  "ESP-La Liga": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.05
+  },
+  "GER-Bundesliga": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.05
+  },
+  "ITA-Serie A": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.316
+  },
+  "FRA-Ligue 1": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.05
+  },
+  "NED-Eredivisie": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.05
+  },
+  "POR-Primeira Liga": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.05
+  },
+  "JPN-J1 League": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.28
+  },
+  "NOR-Eliteserien": {
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.28
+  }
+}
