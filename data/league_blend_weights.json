@@ -4,7 +4,7 @@
     "ou_mod_w": 0.058
   },
   "ENG-Championship": {
-    "mod_w_1x2": 0.081,
+    "mod_w_1x2": 0.079,
     "ou_mod_w": 0.25
   },
   "ESP-La Liga": {
@@ -17,7 +17,7 @@
   },
   "ITA-Serie A": {
     "mod_w_1x2": 0.05,
-    "ou_mod_w": 0.316
+    "ou_mod_w": 0.315
   },
   "FRA-Ligue 1": {
     "mod_w_1x2": 0.05,
