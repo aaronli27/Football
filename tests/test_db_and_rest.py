@@ -12,7 +12,8 @@ def test_upsert_match_stats_preserves_npxg_and_ppda(tmp_path):
     cur = conn.cursor()
 
     cur.execute(
-        "INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO matches (match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ("ENG-Premier_League_01/11/2026_Arsenal_vs_Chelsea", "ENG-Premier League", "2627", "01/11/2026", "Arsenal", "Chelsea", 2, 1, "finished"),
     )
     cur.execute(
@@ -41,7 +42,8 @@ def test_cleanup_removes_legacy_duplicates_and_migrates_norway(tmp_path):
     cur = conn.cursor()
 
     cur.executemany(
-        "INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO matches (match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             ("15/08/2025_Liverpool_Bournemouth", "ENG-Premier League", "2526", "15/08/2025", "Liverpool", "Bournemouth", 4, 2, "finished"),
             ("ENG-Premier_League_15/08/2025_Liverpool_vs_Bournemouth", "ENG-Premier League", "2526", "15/08/2025", "Liverpool", "Bournemouth", 4, 2, "finished"),
@@ -79,7 +81,8 @@ def test_auto_rest_days_works_cross_league_for_ucl(tmp_path):
     madrid_prev = (today - timedelta(days=4)).strftime("%d/%m/%Y")   # 5 天休息
 
     cur.executemany(
-        "INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO matches (match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             ("EPL_1", "ENG-Premier League", "2627", arsenal_prev, "Arsenal", "Chelsea", 2, 1, "finished"),
             ("LALIGA_1", "ESP-La Liga", "2627", madrid_prev, "Real Madrid", "Sevilla", 3, 0, "finished"),

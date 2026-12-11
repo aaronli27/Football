@@ -16,10 +16,10 @@ except Exception:
     st = None
 
 try:
-    from config import ESPN_LEAGUES, LEDGER_DB_PATH
+    from config import ESPN_LEAGUES, LEDGER_DB_PATH, now_hk
     from team_utils import team_names_match
 except ImportError:
-    from src.config import ESPN_LEAGUES, LEDGER_DB_PATH
+    from src.config import ESPN_LEAGUES, LEDGER_DB_PATH, now_hk
     from src.team_utils import team_names_match
 
 GITHUB_CSV_PATH = "data/sim_bets.csv"
@@ -167,7 +167,7 @@ def _sync_db_to_github(action_note: str = "update sim bets", db_path: Path = Non
             _LAST_SYNC_STATUS = {
                 "configured": True,
                 "ok": True,
-                "message": f"已於 {datetime.now():%H:%M:%S} 同步至 GitHub ({GITHUB_DATA_BRANCH})。",
+                "message": f"已於 {now_hk():%H:%M:%S} HKT 同步至 GitHub ({GITHUB_DATA_BRANCH})。",
             }
         else:
             _LAST_SYNC_STATUS = {
@@ -365,7 +365,7 @@ def add_sim_bet(
     init_sim_db(target_db)
     conn = sqlite3.connect(target_db)
     cur = conn.cursor()
-    created_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    created_at = now_hk().strftime("%Y-%m-%d %H:%M")
     clv_val = calc_clv_pct(odds, closing_odds)
     cur.execute(
         """

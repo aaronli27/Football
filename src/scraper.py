@@ -13,6 +13,8 @@ try:
         ESPN_LEAGUES,
         get_current_euro_season_code,
         get_euro_seasons,
+        iso_to_hk_datetime,
+        now_hk,
     )
     from db import init_db, upsert_match_stats, cleanup_legacy_and_corrupt_data
     from http_client import http_get
@@ -25,6 +27,8 @@ except ImportError:
         ESPN_LEAGUES,
         get_current_euro_season_code,
         get_euro_seasons,
+        iso_to_hk_datetime,
+        now_hk,
     )
     from src.db import init_db, upsert_match_stats, cleanup_legacy_and_corrupt_data
     from src.http_client import http_get
@@ -200,7 +204,12 @@ def fetch_euro_historical(seasons: list[str] = None, full_history: bool = False)
         has_real_xg = "HxG" in df.columns and "AxG" in df.columns
         for _, row in df.iterrows():
             match_t, stats_t, odds_d = parse_euro_csv_row(row, league_name, season)
-            cur.execute("INSERT OR REPLACE INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", match_t)
+            cur.execute(
+                "INSERT OR REPLACE INTO matches "
+                "(match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                match_t,
+            )
             upsert_match_stats(cur, *stats_t)
             if has_real_xg and _safe_float(row.get("HxG")) is not None:
                 real_xg_count += 1
@@ -256,7 +265,9 @@ def fetch_extra_historical(days_back: int = 90, full_history: bool = False):
                 mid = f"{league_name}_{d_str}_{h_team}_vs_{a_team}".replace(" ", "_")
 
                 cur.execute(
-                    "INSERT OR REPLACE INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO matches "
+                    "(match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (mid, league_name, season_str, d_str, h_team, a_team, hg, ag, "finished"),
                 )
 
@@ -309,10 +320,16 @@ def _fetch_espn_league_upcoming_day(league_name: str, code: str, dt_str: str, cu
             raw_h = next((c["team"]["displayName"] for c in comps if c.get("homeAway") == "home"), "")
             raw_a = next((c["team"]["displayName"] for c in comps if c.get("homeAway") == "away"), "")
             h_team, a_team = normalize_team(raw_h), normalize_team(raw_a)
-            dt_iso = ev.get("date", "")[:10]
-            dt_fmt = datetime.strptime(dt_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+            raw_date = ev.get("date", "")
+            hk_dt = iso_to_hk_datetime(raw_date)
+            if hk_dt is not None:
+                dt_fmt = hk_dt.strftime("%d/%m/%Y")
+                kickoff_hk = hk_dt.strftime("%Y-%m-%d %H:%M")
+            else:
+                dt_fmt = datetime.strptime(raw_date[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+                kickoff_hk = ""
             mid = f"SCHED_{league_name}_{dt_fmt}_{h_team}_vs_{a_team}".replace(" ", "_")
-            rows.append((mid, league_name, current_season, dt_fmt, h_team, a_team, None, None, "scheduled"))
+            rows.append((mid, league_name, current_season, dt_fmt, h_team, a_team, None, None, "scheduled", kickoff_hk))
     except Exception:
         pass
     return rows
@@ -320,13 +337,15 @@ def _fetch_espn_league_upcoming_day(league_name: str, code: str, dt_str: str, cu
 
 def fetch_espn_upcoming(days_ahead: int = 7):
     """
-    併發逐日從 ESPN Scoreboard API 抓取全部 10 大聯賽 + 歐聯未來 7 天待開賽賽程
-    （解決不帶 dates 參數只回傳單日賽程的問題，並於抓到資料後原子替換）。
+    併發逐日從 ESPN Scoreboard API 抓取全部 10 大聯賽 + 歐聯未來 7 天待開賽賽程，
+    統一轉換為香港時間 (UTC+8) 日期與精確開賽時間（包含香港凌晨 00:00~07:59 跨日賽事）。
     """
+    init_db()
     current_season = get_current_euro_season_code()
     targets = [(lg, code) for lg, code in ESPN_LEAGUES.items() if lg != "KOR-K League 1"]
-    today = datetime.now()
-    date_strs = [(today + timedelta(days=d)).strftime("%Y%m%d") for d in range(0, max(1, days_ahead) + 1)]
+    today_hk = now_hk()
+    # 從昨天 UTC 開始查起，確保香港凌晨 00:00~07:59 開波（對應前一天 UTC）的賽事不遺漏
+    date_strs = [(today_hk + timedelta(days=d)).strftime("%Y%m%d") for d in range(-1, max(1, days_ahead) + 1)]
 
     dedup_rows = {}
     tasks = [(lg, code, d_str) for lg, code in targets for d_str in date_strs]
@@ -343,14 +362,14 @@ def fetch_espn_upcoming(days_ahead: int = 7):
         cur.execute("DELETE FROM matches WHERE status = 'scheduled'")
         cur.executemany(
             "INSERT OR REPLACE INTO matches "
-            "(match_id, league, season, date, home_team, away_team, home_goals, away_goals, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(match_id, league, season, date, home_team, away_team, home_goals, away_goals, status, kickoff_hk) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             new_rows,
         )
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         conn.close()
-    print(f"[未來賽程] 已併發從 ESPN 同步未來 {days_ahead} 天共 {len(new_rows)} 場待開賽賽事（賽季 {current_season}）。")
+    print(f"[未來賽程] 已併發從 ESPN 同步未來 {days_ahead} 天共 {len(new_rows)} 場待開賽賽事（香港時間 HKT，賽季 {current_season}）。")
 
 
 if __name__ == "__main__":

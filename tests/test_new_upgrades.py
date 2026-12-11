@@ -97,3 +97,18 @@ def test_corner_settlement_and_clv_drawdown_analytics(tmp_path):
     assert stats["avg_clv_pct"] > 5.0
     assert stats["expected_pnl"] > 0
     assert list(stats["curve_df"].columns) == ["實際模擬資金 (HKD)", "模型預期資金 (HKD)"]
+
+
+def test_hkt_timezone_conversion_handles_midnight_crossover():
+    from config import format_hk_kickoff, iso_to_hk_datetime
+
+    # ESPN UTC 20:00 -> 香港翌日 04:00 (UTC+8 跨日)
+    hk_late = iso_to_hk_datetime("2026-12-12T20:00Z")
+    assert hk_late.strftime("%d/%m/%Y") == "13/12/2026"
+    assert hk_late.strftime("%Y-%m-%d %H:%M") == "2026-12-13 04:00"
+    assert format_hk_kickoff("2026-12-13 04:00") == "13/12 04:00"
+    assert format_hk_kickoff("2026-12-13 04:00", include_year=True) == "13/12/2026 04:00"
+
+    # HKJC 原生 +08:00 時間維持香港時間不重覆加減
+    hk_native = iso_to_hk_datetime("2026-12-12T23:00:00+08:00")
+    assert hk_native.strftime("%Y-%m-%d %H:%M") == "2026-12-12 23:00"

@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 
 try:
-    from config import PROFITABLE_MARKETS
+    from config import PROFITABLE_MARKETS, format_hk_kickoff
     from hkjc_api import find_hkjc_match_odds
     from model import PoissonMatchPredictor
     from pricing import remove_vig_three_way, remove_vig_two_way
@@ -14,7 +14,7 @@ try:
     from sharp_odds import compute_sharp_to_soft_1x2, compute_sharp_to_soft_two_way
     from team_utils import resolve_team_in_roster
 except ImportError:
-    from src.config import PROFITABLE_MARKETS
+    from src.config import PROFITABLE_MARKETS, format_hk_kickoff
     from src.hkjc_api import find_hkjc_match_odds
     from src.model import PoissonMatchPredictor
     from src.pricing import remove_vig_three_way, remove_vig_two_way
@@ -271,6 +271,7 @@ def scan_daily_hkjc_value_radar(
 
     for _, r in upcoming_df.iterrows():
         lg, raw_h, raw_a, d_str = str(r["league"]), str(r["home_team"]), str(r["away_team"]), str(r["date"])
+        raw_ko_hk = str(r.get("kickoff_hk", "") or "").strip() if hasattr(r, "get") else ""
         try:
             if lg == "UEFA-Champions-League":
                 h = resolve_team_in_roster(raw_h, ucl_model.team_to_league.keys())
@@ -297,8 +298,12 @@ def scan_daily_hkjc_value_radar(
         sharp_map = sharp_by_league.get(lg, {})
         sharp_odds = sharp_map.get(f"{h} vs {a}")
 
+        eff_ko_hk = str((hkjc.get("kickoff_hk") if hkjc else "") or raw_ko_hk).strip()
+        eff_date_hk = str((hkjc.get("match_date_hk") if hkjc else "") or d_str).strip()
+        ko_display = format_hk_kickoff(eff_ko_hk, fallback_date=eff_date_hk)
+
         schedule_rows.append({
-            "日期": d_str,
+            "開賽時間 (HKT)": ko_display,
             "聯賽/盃賽": lg,
             "主隊": h,
             "客隊": a,
@@ -343,7 +348,8 @@ def scan_daily_hkjc_value_radar(
                 if min_ev < ev <= 0.15 and 1.50 <= odd_v <= 3.30:
                     adv, amt = format_kelly_advice(ev, odd_v, bankroll, lg, "主客和 (HAD)")
                     radar_opportunities.append({
-                        "match_date": d_str, "league": lg, "home_team": h, "away_team": a,
+                        "match_date": eff_date_hk, "kickoff_hk": eff_ko_hk, "kickoff_display": ko_display,
+                        "league": lg, "home_team": h, "away_team": a,
                         "market_type": "主客和 (HAD)", "selection": sel_txt, "line": 0.0,
                         "odds": odd_v, "prob_pct": round(p_val * 100, 1), "ev_pct": round(ev * 100, 2),
                         "stake": max(100.0, amt), "advice": adv, "source": src_tag,
@@ -362,7 +368,8 @@ def scan_daily_hkjc_value_radar(
                 if min_ev < ev <= 0.15:
                     adv, amt = format_kelly_advice(ev, odd_v, bankroll, lg, "亞洲讓球 (HDC)", strict_range=False)
                     radar_opportunities.append({
-                        "match_date": d_str, "league": lg, "home_team": h, "away_team": a,
+                        "match_date": eff_date_hk, "kickoff_hk": eff_ko_hk, "kickoff_display": ko_display,
+                        "league": lg, "home_team": h, "away_team": a,
                         "market_type": "亞洲讓球 (HDC)", "selection": sel_txt, "line": al,
                         "odds": odd_v, "prob_pct": round(r_ah["eff_win_prob"] * 100, 1), "ev_pct": round(ev * 100, 2),
                         "stake": max(200.0, amt), "advice": adv, "source": "模型融合",
@@ -381,7 +388,8 @@ def scan_daily_hkjc_value_radar(
                 if min_ev < ev <= 0.15:
                     adv, amt = format_kelly_advice(ev, odd_v, bankroll, lg, "入球大細 (HiLo)", strict_range=False)
                     radar_opportunities.append({
-                        "match_date": d_str, "league": lg, "home_team": h, "away_team": a,
+                        "match_date": eff_date_hk, "kickoff_hk": eff_ko_hk, "kickoff_display": ko_display,
+                        "league": lg, "home_team": h, "away_team": a,
                         "market_type": "入球大細 (HiLo)", "selection": sel_txt, "line": gl,
                         "odds": odd_v, "prob_pct": round(r_ou["eff_win_prob"] * 100, 1), "ev_pct": round(ev * 100, 2),
                         "stake": max(100.0, amt), "advice": adv, "source": "模型融合",
@@ -399,7 +407,8 @@ def scan_daily_hkjc_value_radar(
                 if min_ev < ev <= 0.15:
                     adv, amt = format_kelly_advice(ev, odd_v, bankroll, lg, "角球大細 (Corners)", strict_range=False)
                     radar_opportunities.append({
-                        "match_date": d_str, "league": lg, "home_team": h, "away_team": a,
+                        "match_date": eff_date_hk, "kickoff_hk": eff_ko_hk, "kickoff_display": ko_display,
+                        "league": lg, "home_team": h, "away_team": a,
                         "market_type": "角球大細 (Corners)", "selection": sel_txt, "line": cl,
                         "odds": odd_v, "prob_pct": round(p_val * 100, 1), "ev_pct": round(ev * 100, 2),
                         "stake": max(100.0, amt), "advice": adv, "source": "模型融合",

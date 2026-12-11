@@ -35,9 +35,14 @@ def init_db(db_path: Path = None):
         away_team TEXT NOT NULL,
         home_goals INTEGER,
         away_goals INTEGER,
-        status TEXT DEFAULT 'scheduled'
+        status TEXT DEFAULT 'scheduled',
+        kickoff_hk TEXT
     )
     """)
+
+    match_cols = {row[1] for row in cursor.execute("PRAGMA table_info(matches)").fetchall()}
+    if "kickoff_hk" not in match_cols:
+        cursor.execute("ALTER TABLE matches ADD COLUMN kickoff_hk TEXT")
 
     # 2. 進階數據表 (xG、射門、射正、角球、npxG、PPDA)
     cursor.execute("""

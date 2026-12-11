@@ -11,12 +11,16 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 # Streamlit Cloud 熱重載時不會自動重載已存在於 sys.modules 的舊版子模組；偵測到缺少新函式時主動重載
+if "config" in sys.modules and not hasattr(sys.modules["config"], "now_hk"):
+    importlib.reload(sys.modules["config"])
 if "sim_ledger" in sys.modules and not hasattr(sys.modules["sim_ledger"], "sync_ledger_from_github"):
     importlib.reload(sys.modules["sim_ledger"])
 if "hkjc_api" in sys.modules and not hasattr(sys.modules["hkjc_api"], "CORE_ODDS_TYPES"):
     importlib.reload(sys.modules["hkjc_api"])
+if "ui_helpers" in sys.modules and not hasattr(sys.modules["ui_helpers"], "format_hk_kickoff"):
+    importlib.reload(sys.modules["ui_helpers"])
 
-from config import DB_PATH, LEAGUE_MOD_WEIGHTS, PROFITABLE_MARKETS
+from config import DB_PATH, LEAGUE_MOD_WEIGHTS, PROFITABLE_MARKETS, format_hk_kickoff, now_hk
 from hkjc_api import fetch_hkjc_live_matches, find_hkjc_match_odds
 from hkjc_ocr import parse_hkjc_screenshot
 from lineup_intel import fetch_match_lineup_and_injuries
@@ -88,20 +92,24 @@ def load_scheduled_matches(league_filter: str = "") -> pd.DataFrame:
     if not DB_PATH.exists():
         return pd.DataFrame()
     conn = sqlite3.connect(DB_PATH)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(matches)").fetchall()}
+    ko_expr = "COALESCE(kickoff_hk, '') AS kickoff_hk" if "kickoff_hk" in cols else "'' AS kickoff_hk"
     if league_filter:
         df = pd.read_sql_query(
-            "SELECT date, league, home_team, away_team FROM matches WHERE league = ? AND status = 'scheduled'",
+            f"SELECT date, league, home_team, away_team, {ko_expr} FROM matches WHERE league = ? AND status = 'scheduled'",
             conn,
             params=(league_filter,),
         )
     else:
         df = pd.read_sql_query(
-            "SELECT date, league, home_team, away_team FROM matches WHERE status = 'scheduled'",
+            f"SELECT date, league, home_team, away_team, {ko_expr} FROM matches WHERE status = 'scheduled'",
             conn,
         )
     conn.close()
     if not df.empty:
-        df["dt"] = pd.to_datetime(df["date"], format="%d/%m/%Y", errors="coerce")
+        ko_dt = pd.to_datetime(df["kickoff_hk"], format="%Y-%m-%d %H:%M", errors="coerce")
+        fallback_dt = pd.to_datetime(df["date"], format="%d/%m/%Y", errors="coerce")
+        df["dt"] = ko_dt.fillna(fallback_dt)
         df = df.dropna(subset=["dt"]).sort_values(["dt", "league"]).reset_index(drop=True)
     return df
 
@@ -152,6 +160,7 @@ with st.sidebar:
     _sb_pool = get_cached_hkjc_live_pool()
     _latest_dt, _sched_cnt = get_db_freshness_summary()
     st.metric("已同步 HKJC 開售賽事", f"{len(_sb_pool)} 場")
+    st.caption(f"🕒 香港時間：**{now_hk():%Y-%m-%d %H:%M} HKT**")
     st.caption(f"🗄️ 資料庫最新完賽：**{_latest_dt}** ｜ 待開賽 **{_sched_cnt}** 場（每日自動更新）")
 
     if get_odds_api_key():
@@ -188,8 +197,8 @@ def render_tab_schedule():
         st.warning("資料庫目前沒有待開賽賽程，請先執行 `python src/scraper.py`。")
         return
 
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    end_date = today + timedelta(days=days)
+    today = now_hk().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    end_date = today + timedelta(days=days, hours=23, minutes=59)
     upcoming = df[(df["dt"] >= today) & (df["dt"] <= end_date)]
     if upcoming.empty:
         st.info("所選天數內暫無賽程，以下顯示最近期的 15 場待開賽賽事：")
@@ -217,7 +226,7 @@ def render_tab_schedule():
         radar_table = pd.DataFrame([
             {
                 "賽道": "🌟白名單" if op["is_whitelist"] else "👀觀察",
-                "日期": op["match_date"],
+                "開賽時間 (HKT)": op.get("kickoff_display") or op["match_date"],
                 "聯賽": op["league"],
                 "對陣": f"{op['home_team']} vs {op['away_team']}",
                 "玩法": op["market_type"],
@@ -236,7 +245,7 @@ def render_tab_schedule():
         with st.container(border=True):
             q1, q2 = st.columns([2.6, 1.0], vertical_alignment="bottom")
             op_labels = [
-                f"[{op['match_date']}] {op['home_team']} vs {op['away_team']} | {op['selection']} @ {op['odds']:.2f} (EV {op['ev_pct']:+.1f}%)"
+                f"[{op.get('kickoff_display') or op['match_date']} HKT] {op['home_team']} vs {op['away_team']} | {op['selection']} @ {op['odds']:.2f} (EV {op['ev_pct']:+.1f}%)"
                 for op in radar_ops
             ]
             chosen_idx = q1.selectbox("⚡ 一鍵將雷達推薦寫入模擬買波帳本", range(len(op_labels)), format_func=lambda i: op_labels[i], key="radar_quick_pick")
@@ -272,15 +281,15 @@ def render_tab_domestic():
     hkjc_pool = get_cached_hkjc_live_pool()
     ucl_mod = load_ucl_model()
 
-    # 未來 3 天（可自調 1~7 天）一鍵賽程下拉選單，選取後自動切換聯賽、主客隊並載入 HKJC 即時賠率
+    # 未來 3 天（可自調 3/5/7 天）一鍵賽程下拉選單（香港時間 HKT），選取後自動切換聯賽、主客隊並載入 HKJC 即時賠率
     sched_df = load_scheduled_matches()
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = now_hk().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     fp1, fp2 = st.columns([2.6, 1.0])
     dom_days = fp2.selectbox("賽程天數範圍", [3, 5, 7], index=0, format_func=lambda d: f"未來 {d} 天", key="dom_sched_days")
 
     quick_items = []
     if not sched_df.empty:
-        end_dt = today + timedelta(days=dom_days)
+        end_dt = today + timedelta(days=dom_days, hours=23, minutes=59)
         dom_upcoming = sched_df[
             (sched_df["dt"] >= today)
             & (sched_df["dt"] <= end_dt)
@@ -294,22 +303,26 @@ def render_tab_domestic():
             if not rh or not ra:
                 continue
             hk_hit = find_hkjc_match_odds(rh, ra, hkjc_pool) if hkjc_pool else {}
+            eff_ko = (hk_hit.get("kickoff_hk") if hk_hit else "") or str(r.get("kickoff_hk", "") or "")
+            ko_txt = format_hk_kickoff(eff_ko, fallback_date=str(r["date"]))
             tag = "🟢 HKJC已開售" if hk_hit else "⚪ 未開售"
-            label = f"{r['date']} | [{lg}] {rh} vs {ra} ({tag})"
-            quick_items.append({"label": label, "league": lg, "home": rh, "away": ra})
+            label = f"{ko_txt} HKT | [{lg}] {rh} vs {ra} ({tag})"
+            quick_items.append({"label": label, "league": lg, "home": rh, "away": ra, "kickoff_txt": ko_txt})
 
     pick_labels = ["✍️ 手動自選聯賽與對陣"] + [it["label"] for it in quick_items]
     sel_quick = fp1.selectbox(
-        f"📅 一鍵選擇未來 {dom_days} 天賽事（自動帶入對陣與 HKJC 賠率）",
+        f"📅 一鍵選擇未來 {dom_days} 天賽事（香港時間 HKT・自動帶入對陣與 HKJC 賠率）",
         pick_labels,
         key="dom_quick_fixture",
     )
 
+    picked_ko_txt = ""
     if sel_quick != "✍️ 手動自選聯賽與對陣":
         picked = quick_items[pick_labels.index(sel_quick) - 1]
         def_lg = picked["league"]
         def_h_team = picked["home"]
         def_a_team = picked["away"]
+        picked_ko_txt = picked["kickoff_txt"]
         pick_tag = f"{def_lg}_{def_h_team}_{def_a_team}"
     else:
         def_lg = available_leagues[0]
@@ -387,10 +400,17 @@ def render_tab_domestic():
                 ("h_ah_odd", "亞洲讓球"), ("over_g_odd", "入球大細"), ("over_c_odd", "角球大細"),
             ] if hkjc_match.get(key)
         ]
-        st.success(f"🟢 已自動同步 HKJC 足智彩即時賠率：**{hkjc_match.get('hkjc_label')}**（已載入：{' / '.join(synced_pools)}）")
+        ko_badge = ""
+        eff_ko_dom = hkjc_match.get("kickoff_hk") or ""
+        if eff_ko_dom:
+            ko_badge = f" ｜ ⏰ 開賽：**{format_hk_kickoff(eff_ko_dom, include_year=True)} HKT**"
+        elif picked_ko_txt:
+            ko_badge = f" ｜ ⏰ 開賽：**{picked_ko_txt} HKT**"
+        st.success(f"🟢 已自動同步 HKJC 足智彩即時賠率：**{hkjc_match.get('hkjc_label')}**{ko_badge}（已載入：{' / '.join(synced_pools)}）")
         auto_data = {**auto_data, **hkjc_match}
     elif sel_quick != "✍️ 手動自選聯賽與對陣":
-        st.info("ℹ️ 馬會尚未開售此場次（或超出馬會當前預售範圍），下方已先載入 ESPN 參考賠率／預設值，亦可上傳截圖或手動微調。")
+        ko_note = f"（⏰ 開賽：{picked_ko_txt} HKT）" if picked_ko_txt else ""
+        st.info(f"ℹ️ 馬會尚未開售此場次{ko_note}，下方已先載入 ESPN 參考賠率／預設值，亦可上傳截圖或手動微調。")
 
     # Sharp-to-Soft 銳盤（自動由 The Odds API 拉取或手動輸入 Pinnacle/Betfair 賠率）
     sharp_map = get_cached_sharp_odds(league) if get_odds_api_key() else {}
@@ -579,9 +599,10 @@ def render_tab_ucl():
 
     if not ucl_sched.empty:
         ucl_options = ["手動自選對陣"] + [
-            f"{r['date']} | {r['home_team']} vs {r['away_team']}" for _, r in ucl_sched.iterrows()
+            f"{format_hk_kickoff(r.get('kickoff_hk', ''), fallback_date=str(r['date']))} HKT | {r['home_team']} vs {r['away_team']}"
+            for _, r in ucl_sched.iterrows()
         ]
-        sel_ucl_fix = st.selectbox("📅 一鍵載入未來歐聯賽程", ucl_options, key="ucl_sched_sel")
+        sel_ucl_fix = st.selectbox("📅 一鍵載入未來歐聯賽程（香港時間 HKT）", ucl_options, key="ucl_sched_sel")
         if sel_ucl_fix != "手動自選對陣":
             cand_h, cand_a = sel_ucl_fix.split(" | ")[1].split(" vs ")
             if cand_h in all_teams:
@@ -666,7 +687,9 @@ def render_tab_ucl():
     u_auto = dict(u_live_odds.get(f"{u_home} vs {u_away}", {}))
     u_hkjc_match = find_hkjc_match_odds(u_home, u_away, get_cached_hkjc_live_pool())
     if u_hkjc_match:
-        st.success(f"🟢 已同步 HKJC 歐聯即時賠率：**{u_hkjc_match.get('hkjc_label')}**")
+        u_ko = format_hk_kickoff(u_hkjc_match.get("kickoff_hk", ""), include_year=True)
+        u_ko_badge = f" ｜ ⏰ 開賽：**{u_ko} HKT**" if u_ko else ""
+        st.success(f"🟢 已同步 HKJC 歐聯即時賠率：**{u_hkjc_match.get('hkjc_label')}**{u_ko_badge}")
         u_auto = {**u_auto, **u_hkjc_match}
 
     u_sharp_map = get_cached_sharp_odds("UEFA-Champions-League") if get_odds_api_key() else {}
@@ -865,7 +888,7 @@ def render_tab_ledger():
             st.download_button(
                 "📥 匯出 CSV",
                 data=csv_bytes,
-                file_name=f"hkjc_sim_bets_{datetime.now():%Y%m%d}.csv",
+                file_name=f"hkjc_sim_bets_{now_hk():%Y%m%d}.csv",
                 mime="text/csv",
                 width="stretch",
                 key="sim_export_csv",
@@ -892,13 +915,16 @@ def render_tab_ledger():
     entry_mode = st.segmented_control("選擇賽事來源", mode_options, default=mode_options[0], key="sim_entry_mode")
 
     if entry_mode == mode_options[0] and not sched_all.empty:
-        fix_labels = [f"{r['date']} | [{r['league']}] {r['home_team']} vs {r['away_team']}" for _, r in sched_all.iterrows()]
-        sel_fix = st.selectbox("選擇待開賽場次", fix_labels, key="sim_sched_pick")
+        fix_labels = [
+            f"{format_hk_kickoff(r.get('kickoff_hk', ''), fallback_date=str(r['date']))} HKT | [{r['league']}] {r['home_team']} vs {r['away_team']}"
+            for _, r in sched_all.iterrows()
+        ]
+        sel_fix = st.selectbox("選擇待開賽場次（香港時間 HKT）", fix_labels, key="sim_sched_pick")
         picked_row = sched_all.iloc[fix_labels.index(sel_fix)]
         s_date, s_league, s_home, s_away = str(picked_row["date"]), str(picked_row["league"]), str(picked_row["home_team"]), str(picked_row["away_team"])
     else:
         mc1, mc2, mc3, mc4 = st.columns([1.2, 1.5, 1.8, 1.8])
-        s_date = mc1.text_input("比賽日期 (DD/MM/YYYY)", value=datetime.now().strftime("%d/%m/%Y"), key="sim_m_date")
+        s_date = mc1.text_input("比賽日期 (香港時間 DD/MM/YYYY)", value=now_hk().strftime("%d/%m/%Y"), key="sim_m_date")
         s_league = mc2.selectbox("聯賽 / 盃賽", list(LEAGUE_MOD_WEIGHTS.keys()) + ["UEFA-Champions-League", "其他盃賽/國際賽"], key="sim_m_lg")
         s_home = mc3.text_input("主隊名稱", value="Arsenal", key="sim_m_home")
         s_away = mc4.text_input("客隊名稱", value="Chelsea", key="sim_m_away")

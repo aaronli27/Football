@@ -1,10 +1,12 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 import time
 
 try:
+    from config import iso_to_hk_datetime, now_hk
     from http_client import http_post_json
     from team_utils import normalize_team, parse_handicap_line, team_similarity
 except ImportError:
+    from src.config import iso_to_hk_datetime, now_hk
     from src.http_client import http_post_json
     from src.team_utils import normalize_team, parse_handicap_line, team_similarity
 
@@ -204,11 +206,17 @@ def _parse_matches_payload(raw_matches: list) -> list:
 
         home_en = h_obj.get("name_en", "")
         away_en = a_obj.get("name_en", "")
+        raw_ko = m.get("kickOffTime") or ""
+        hk_dt = iso_to_hk_datetime(raw_ko)
+        kickoff_hk = hk_dt.strftime("%Y-%m-%d %H:%M") if hk_dt else ""
+        match_date_hk = hk_dt.strftime("%d/%m/%Y") if hk_dt else ""
         parsed_list.append({
             "internal_id": str(m.get("id") or ""),
             "hkjc_id": mid,
             "match_date": m.get("matchDate"),
-            "kickoff": m.get("kickOffTime"),
+            "kickoff": raw_ko,
+            "kickoff_hk": kickoff_hk,
+            "match_date_hk": match_date_hk,
             "league_en": t_obj.get("name_en", ""),
             "league_ch": t_obj.get("name_ch", ""),
             "home_en": home_en,
@@ -249,7 +257,7 @@ def fetch_hkjc_live_matches(max_matches: int = 240, days_ahead: int = 3, force_r
     # 先按目標天數過濾再查全彩池，避免拉取過遠期賽事造成無謂延遲
     target_matches = base_matches
     if days_ahead and days_ahead > 0:
-        cutoff = (datetime.now() + timedelta(days=days_ahead + 1)).strftime("%Y-%m-%d")
+        cutoff = (now_hk() + timedelta(days=days_ahead + 1)).strftime("%Y-%m-%d")
         filtered_base = [
             m for m in base_matches
             if not str(m.get("matchDate") or "")[:10] or str(m.get("matchDate") or "")[:10] <= cutoff
@@ -348,5 +356,9 @@ def find_hkjc_match_odds(home_team: str, away_team: str, hkjc_matches: list = No
         res = dict(best_item["flat_odds"])
         res["hkjc_id"] = best_item["hkjc_id"]
         res["hkjc_label"] = f"{best_item['home_ch']} vs {best_item['away_ch']} ({best_item['hkjc_id']})"
+        if best_item.get("kickoff_hk"):
+            res["kickoff_hk"] = best_item["kickoff_hk"]
+        if best_item.get("match_date_hk"):
+            res["match_date_hk"] = best_item["match_date_hk"]
         return res
     return {}
