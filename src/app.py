@@ -1,62 +1,47 @@
+import importlib
 import sqlite3
+import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-try:
-    from config import DB_PATH, LEAGUE_MOD_WEIGHTS, PROFITABLE_MARKETS
-    from hkjc_api import fetch_hkjc_live_matches, find_hkjc_match_odds
-    from hkjc_ocr import parse_hkjc_screenshot
-    from lineup_intel import fetch_match_lineup_and_injuries
-    from model import FORMATION_PROFILES, PoissonMatchPredictor, analyze_in_play_match
-    from odds_fetcher import fetch_espn_live_odds
-    from residual_ml import get_learned_blend_weights
-    from sharp_odds import fetch_sharp_live_odds, get_odds_api_key
-    from sim_ledger import (
-        MARKET_TYPES,
-        STATUS_OPTIONS,
-        add_sim_bet,
-        auto_settle_pending_bets,
-        compute_ledger_analytics,
-        delete_sim_bet,
-        get_last_sync_status,
-        import_sim_bets_csv,
-        init_sim_db,
-        load_all_sim_bets,
-        restore_sim_bets_dataframe,
-        settle_bet_manual,
-        sync_ledger_from_github,
-    )
-    from team_utils import resolve_team_in_roster
-    from ucl_and_daily import CrossLeagueUCLPredictor
-    from ui_helpers import build_full_market_ev_table, format_kelly_advice, scan_daily_hkjc_value_radar
-except ImportError:
-    from src.config import DB_PATH, LEAGUE_MOD_WEIGHTS, PROFITABLE_MARKETS
-    from src.hkjc_api import fetch_hkjc_live_matches, find_hkjc_match_odds
-    from src.hkjc_ocr import parse_hkjc_screenshot
-    from src.lineup_intel import fetch_match_lineup_and_injuries
-    from src.model import FORMATION_PROFILES, PoissonMatchPredictor, analyze_in_play_match
-    from src.odds_fetcher import fetch_espn_live_odds
-    from src.residual_ml import get_learned_blend_weights
-    from src.sharp_odds import fetch_sharp_live_odds, get_odds_api_key
-    from src.sim_ledger import (
-        MARKET_TYPES,
-        STATUS_OPTIONS,
-        add_sim_bet,
-        auto_settle_pending_bets,
-        compute_ledger_analytics,
-        delete_sim_bet,
-        get_last_sync_status,
-        import_sim_bets_csv,
-        init_sim_db,
-        load_all_sim_bets,
-        restore_sim_bets_dataframe,
-        settle_bet_manual,
-        sync_ledger_from_github,
-    )
-    from src.team_utils import resolve_team_in_roster
-    from src.ucl_and_daily import CrossLeagueUCLPredictor
-    from src.ui_helpers import build_full_market_ev_table, format_kelly_advice, scan_daily_hkjc_value_radar
+_SRC_DIR = str(Path(__file__).resolve().parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+# Streamlit Cloud 熱重載時不會自動重載已存在於 sys.modules 的舊版子模組；偵測到缺少新函式時主動重載
+if "sim_ledger" in sys.modules and not hasattr(sys.modules["sim_ledger"], "sync_ledger_from_github"):
+    importlib.reload(sys.modules["sim_ledger"])
+if "hkjc_api" in sys.modules and not hasattr(sys.modules["hkjc_api"], "CORE_ODDS_TYPES"):
+    importlib.reload(sys.modules["hkjc_api"])
+
+from config import DB_PATH, LEAGUE_MOD_WEIGHTS, PROFITABLE_MARKETS
+from hkjc_api import fetch_hkjc_live_matches, find_hkjc_match_odds
+from hkjc_ocr import parse_hkjc_screenshot
+from lineup_intel import fetch_match_lineup_and_injuries
+from model import FORMATION_PROFILES, PoissonMatchPredictor, analyze_in_play_match
+from odds_fetcher import fetch_espn_live_odds
+from residual_ml import get_learned_blend_weights
+from sharp_odds import fetch_sharp_live_odds, get_odds_api_key
+from sim_ledger import (
+    MARKET_TYPES,
+    STATUS_OPTIONS,
+    add_sim_bet,
+    auto_settle_pending_bets,
+    compute_ledger_analytics,
+    delete_sim_bet,
+    get_last_sync_status,
+    import_sim_bets_csv,
+    init_sim_db,
+    load_all_sim_bets,
+    restore_sim_bets_dataframe,
+    settle_bet_manual,
+    sync_ledger_from_github,
+)
+from team_utils import resolve_team_in_roster
+from ucl_and_daily import CrossLeagueUCLPredictor
+from ui_helpers import build_full_market_ev_table, format_kelly_advice, scan_daily_hkjc_value_radar
 
 
 st.set_page_config(page_title="HKJC 足球量化戰情室", page_icon="⚽", layout="wide", initial_sidebar_state="collapsed")
