@@ -21,9 +21,11 @@ try:
         delete_sim_bet,
         get_last_sync_status,
         import_sim_bets_csv,
+        init_sim_db,
         load_all_sim_bets,
         restore_sim_bets_dataframe,
         settle_bet_manual,
+        sync_ledger_from_github,
     )
     from team_utils import resolve_team_in_roster
     from ucl_and_daily import CrossLeagueUCLPredictor
@@ -46,9 +48,11 @@ except ImportError:
         delete_sim_bet,
         get_last_sync_status,
         import_sim_bets_csv,
+        init_sim_db,
         load_all_sim_bets,
         restore_sim_bets_dataframe,
         settle_bet_manual,
+        sync_ledger_from_github,
     )
     from src.team_utils import resolve_team_in_roster
     from src.ucl_and_daily import CrossLeagueUCLPredictor
@@ -172,6 +176,7 @@ with st.sidebar:
 
     st.divider()
     st.header("☁️ 帳本雲端備份狀態")
+    init_sim_db()
     _sync_st = get_last_sync_status()
     if _sync_st["configured"]:
         if _sync_st["ok"]:
@@ -841,7 +846,7 @@ def render_tab_ledger():
     st.subheader("📝 模擬買波落注台、自動派彩（含角球大細）與 CLV 風控儀表板")
 
     bets_df = get_persistent_sim_bets()
-    top_c1, top_c2, top_c3 = st.columns([1.4, 1.3, 1.3], vertical_alignment="bottom")
+    top_c1, top_c2, top_c3, top_c4 = st.columns([1.2, 1.3, 1.1, 1.0], vertical_alignment="bottom")
     init_bankroll = top_c1.number_input("模擬起始總本金 (HKD)", min_value=500, value=10000, step=1000, key="sim_init_br")
 
     with top_c2:
@@ -858,10 +863,22 @@ def render_tab_ledger():
                 st.caption(msg)
 
     with top_c3:
+        if st.button("☁️ 從雲端拉取帳本", width="stretch", key="sim_pull_cloud_btn"):
+            ok_pull, pull_msg = sync_ledger_from_github()
+            if ok_pull:
+                bets_df = load_all_sim_bets()
+                st.session_state["sim_bets_backup"] = bets_df.copy()
+                st.session_state["sim_intentionally_empty"] = bets_df.empty
+                st.success(f"✅ {pull_msg}")
+                st.rerun(scope="fragment")
+            else:
+                st.error(pull_msg)
+
+    with top_c4:
         if not bets_df.empty:
             csv_bytes = bets_df.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
-                "📥 匯出全部記錄 (CSV)",
+                "📥 匯出 CSV",
                 data=csv_bytes,
                 file_name=f"hkjc_sim_bets_{datetime.now():%Y%m%d}.csv",
                 mime="text/csv",

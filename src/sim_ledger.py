@@ -113,16 +113,21 @@ def _ensure_data_branch(token: str, repo: str) -> str:
     return "main"
 
 
-def _github_get_file(token: str, repo: str, path: str, branch: str) -> tuple:
+def _github_get_file_with_status(token: str, repo: str, path: str, branch: str) -> tuple:
     url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}"
     st_code, data = _gh_request(url, token)
     if st_code == 200 and data.get("content"):
         try:
             content = base64.b64decode(data["content"]).decode("utf-8-sig")
-            return content, data.get("sha")
+            return st_code, content, data.get("sha")
         except Exception:
-            return None, None
-    return None, None
+            return st_code, None, None
+    return st_code, None, None
+
+
+def _github_get_file(token: str, repo: str, path: str, branch: str) -> tuple:
+    _, content, sha = _github_get_file_with_status(token, repo, path, branch)
+    return content, sha
 
 
 def _github_put_file(token: str, repo: str, path: str, csv_text: str, message: str) -> tuple[bool, int]:
@@ -180,53 +185,105 @@ def _sync_db_to_github(action_note: str = "update sim bets", db_path: Path = Non
         return False
 
 
-def _hydrate_db_from_github_if_needed(db_path: Path = None):
+def _is_default_ledger_db(db_path: Path = None) -> bool:
+    if db_path is None:
+        return True
+    try:
+        return Path(db_path).resolve() == LEDGER_DB_PATH.resolve()
+    except Exception:
+        return False
+
+
+def _hydrate_db_from_github_if_needed(db_path: Path = None, force: bool = False) -> tuple[bool, str]:
     global _CLOUD_HYDRATED, _LAST_SYNC_STATUS
-    if _CLOUD_HYDRATED or db_path is not None:
-        return
+    if not _is_default_ledger_db(db_path):
+        return False, "非預設帳本資料庫，略過雲端同步。"
+    if _CLOUD_HYDRATED and not force:
+        return True, _LAST_SYNC_STATUS.get("message", "")
 
     token, repo = _get_github_config()
     if not token:
-        return
+        _LAST_SYNC_STATUS = {"configured": False, "ok": True, "message": "未設定 GITHUB_TOKEN，僅儲存於本機 SQLite。"}
+        return False, _LAST_SYNC_STATUS["message"]
 
     conn = sqlite3.connect(LEDGER_DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM sim_bets")
     local_count = cur.fetchone()[0]
     conn.close()
-    if local_count > 0:
+    if local_count > 0 and not force:
         _CLOUD_HYDRATED = True
-        return
+        if not _LAST_SYNC_STATUS.get("configured"):
+            _LAST_SYNC_STATUS = {
+                "configured": True,
+                "ok": True,
+                "message": f"已連線 GitHub 雲端備份（本機已有 {local_count} 筆注單）。",
+            }
+        return True, _LAST_SYNC_STATUS["message"]
 
-    csv_text, _ = _github_get_file(token, repo, GITHUB_CSV_PATH, GITHUB_DATA_BRANCH)
-    if not csv_text:
-        csv_text, _ = _github_get_file(token, repo, GITHUB_CSV_PATH, "main")
+    st_code, csv_text, _ = _github_get_file_with_status(token, repo, GITHUB_CSV_PATH, GITHUB_DATA_BRANCH)
+    used_branch = GITHUB_DATA_BRANCH
+    if not csv_text and st_code in (404, 0):
+        st2, csv2, _ = _github_get_file_with_status(token, repo, GITHUB_CSV_PATH, "main")
+        if csv2:
+            st_code, csv_text, used_branch = st2, csv2, "main"
 
     if not csv_text or not csv_text.strip():
-        _CLOUD_HYDRATED = True
-        return
+        if st_code == 404:
+            # 雲端尚未建立備份檔，標記已完成初始化；若之後新增注單會自動建立
+            _CLOUD_HYDRATED = True
+            _LAST_SYNC_STATUS = {
+                "configured": True,
+                "ok": True,
+                "message": f"已連線 GitHub ({GITHUB_DATA_BRANCH})，雲端尚無歷史備份檔。",
+            }
+            return True, _LAST_SYNC_STATUS["message"]
+        # 網路錯誤或權限錯誤時不鎖死 _CLOUD_HYDRATED，允許下次重試
+        _LAST_SYNC_STATUS = {
+            "configured": True,
+            "ok": False,
+            "message": f"無法從 GitHub 讀取帳本（HTTP {st_code}），請檢查 GITHUB_TOKEN 權限或稍後重試。",
+        }
+        return False, _LAST_SYNC_STATUS["message"]
 
     try:
         df = pd.read_csv(io.StringIO(csv_text), keep_default_na=False)
+        # 清除可能殘留的 UTF-8 BOM 欄位名
+        df.columns = [str(c).lstrip("\ufeff").strip() for c in df.columns]
         if df.empty:
             _CLOUD_HYDRATED = True
-            return
-        restore_sim_bets_dataframe(df, sync_github=False)
+            _LAST_SYNC_STATUS = {
+                "configured": True,
+                "ok": True,
+                "message": f"已連線 GitHub ({used_branch})，目前帳本為 0 筆。",
+            }
+            return True, _LAST_SYNC_STATUS["message"]
+        # 先標記已還原再呼叫 restore，避免任何遞迴呼叫 init_sim_db
         _CLOUD_HYDRATED = True
+        restored = restore_sim_bets_dataframe(df, sync_github=False, replace=force)
         _LAST_SYNC_STATUS = {
             "configured": True,
             "ok": True,
-            "message": f"已從 GitHub ({GITHUB_DATA_BRANCH}) 還原 {len(df)} 筆歷史注單。",
+            "message": f"已從 GitHub ({used_branch}) 還原 {restored} 筆歷史注單。",
         }
+        return True, _LAST_SYNC_STATUS["message"]
     except Exception as e:
+        _CLOUD_HYDRATED = False
         _LAST_SYNC_STATUS = {
             "configured": True,
             "ok": False,
             "message": f"從 GitHub 還原帳本失敗：{e}",
         }
+        return False, _LAST_SYNC_STATUS["message"]
 
 
-def init_sim_db(db_path: Path = None):
+def sync_ledger_from_github() -> tuple[bool, str]:
+    """強制從 GitHub sim-ledger-data 分支拉取最新帳本覆寫本機快取（跨裝置同步或接收自動結算）。"""
+    init_sim_db(hydrate=False)
+    return _hydrate_db_from_github_if_needed(force=True)
+
+
+def init_sim_db(db_path: Path = None, hydrate: bool = True):
     target_db = Path(db_path) if db_path is not None else LEDGER_DB_PATH
     target_db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target_db)
@@ -262,7 +319,8 @@ def init_sim_db(db_path: Path = None):
         cur.execute("ALTER TABLE sim_bets ADD COLUMN clv_pct REAL DEFAULT 0.0")
     conn.commit()
     conn.close()
-    _hydrate_db_from_github_if_needed(db_path=db_path)
+    if hydrate:
+        _hydrate_db_from_github_if_needed(db_path=db_path)
 
 
 def calc_hkjc_pnl(status: str, stake: float, odds: float) -> float:
@@ -343,15 +401,24 @@ def add_sim_bet(
         _sync_db_to_github(f"add bet {home_team} vs {away_team}")
 
 
-def restore_sim_bets_dataframe(df: pd.DataFrame, db_path: Path = None, sync_github: bool = True) -> int:
+def restore_sim_bets_dataframe(
+    df: pd.DataFrame,
+    db_path: Path = None,
+    sync_github: bool = True,
+    replace: bool = False,
+) -> int:
     """以單一交易完整還原注單 DataFrame（保留原有 status / result_score / pnl / closing_odds / clv_pct）。"""
     target_db = Path(db_path) if db_path is not None else LEDGER_DB_PATH
-    init_sim_db(target_db)
+    init_sim_db(target_db, hydrate=False)
     if df is None or df.empty:
         return 0
 
     conn = sqlite3.connect(target_db)
     cur = conn.cursor()
+    if replace:
+        cur.execute("DELETE FROM sim_bets")
+    existing_cnt = cur.execute("SELECT COUNT(*) FROM sim_bets").fetchone()[0]
+    preserve_ids = (existing_cnt == 0) and ("bet_id" in df.columns)
     inserted = 0
     for _, r in df.iterrows():
         status = str(r.get("status") or "待開獎 (Pending)")
@@ -363,41 +430,64 @@ def restore_sim_bets_dataframe(df: pd.DataFrame, db_path: Path = None, sync_gith
         closing_o = float(raw_close) if raw_close not in ("", "nan", "None") else 0.0
         raw_clv = str(r.get("clv_pct", "")).strip()
         clv_p = float(raw_clv) if raw_clv not in ("", "nan", "None") else calc_clv_pct(odds, closing_o)
-        cur.execute(
-            """
-            INSERT INTO sim_bets (
-                created_at, match_date, league, home_team, away_team,
-                market_type, selection, line, odds, stake,
-                model_prob, ev_pct, is_whitelist, status, result_score, pnl, notes,
-                closing_odds, clv_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(r.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M")),
-                str(r["match_date"]),
-                str(r["league"]),
-                str(r["home_team"]),
-                str(r["away_team"]),
-                str(r["market_type"]),
-                str(r["selection"]),
-                float(r.get("line") or 0.0),
-                odds,
-                stake,
-                float(r.get("model_prob") or 0.0),
-                float(r.get("ev_pct") or 0.0),
-                int(float(r.get("is_whitelist") or 0)),
-                status,
-                str(r.get("result_score") or ""),
-                pnl,
-                str(r.get("notes") or ""),
-                closing_o,
-                clv_p,
-            ),
+
+        raw_bid = str(r.get("bet_id", "")).strip() if preserve_ids else ""
+        parsed_bid = None
+        if raw_bid and raw_bid not in ("nan", "None"):
+            try:
+                parsed_bid = int(float(raw_bid))
+            except Exception:
+                parsed_bid = None
+
+        row_vals = (
+            str(r.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M")),
+            str(r["match_date"]),
+            str(r["league"]),
+            str(r["home_team"]),
+            str(r["away_team"]),
+            str(r["market_type"]),
+            str(r["selection"]),
+            float(r.get("line") or 0.0),
+            odds,
+            stake,
+            float(r.get("model_prob") or 0.0),
+            float(r.get("ev_pct") or 0.0),
+            int(float(r.get("is_whitelist") or 0)),
+            status,
+            str(r.get("result_score") or ""),
+            pnl,
+            str(r.get("notes") or ""),
+            closing_o,
+            clv_p,
         )
+        if parsed_bid is not None and parsed_bid > 0:
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO sim_bets (
+                    bet_id, created_at, match_date, league, home_team, away_team,
+                    market_type, selection, line, odds, stake,
+                    model_prob, ev_pct, is_whitelist, status, result_score, pnl, notes,
+                    closing_odds, clv_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (parsed_bid,) + row_vals,
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO sim_bets (
+                    created_at, match_date, league, home_team, away_team,
+                    market_type, selection, line, odds, stake,
+                    model_prob, ev_pct, is_whitelist, status, result_score, pnl, notes,
+                    closing_odds, clv_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                row_vals,
+            )
         inserted += 1
     conn.commit()
     conn.close()
-    if sync_github and db_path is None:
+    if sync_github and _is_default_ledger_db(db_path):
         _sync_db_to_github(f"restore {inserted} bets")
     return inserted
 
