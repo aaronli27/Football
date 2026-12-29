@@ -1,10 +1,10 @@
 {
   "ENG-Premier League": {
-    "mod_w_1x2": 0.051,
-    "ou_mod_w": 0.061
+    "mod_w_1x2": 0.05,
+    "ou_mod_w": 0.062
   },
   "ENG-Championship": {
-    "mod_w_1x2": 0.07,
+    "mod_w_1x2": 0.076,
     "ou_mod_w": 0.23
   },
   "ESP-La Liga": {
